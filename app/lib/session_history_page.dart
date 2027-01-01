@@ -1,7 +1,6 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:path_provider/path_provider.dart';
 
 import 'local_store.dart';
 import 'message_widgets.dart';
@@ -50,9 +49,9 @@ class _SessionHistoryPageState extends State<SessionHistoryPage> {
   }
 
   Future<void> _load() async {
-    final base = await getApplicationDocumentsDirectory();
-    final dir = Directory('${base.path}/phone_agent_chat');
-    final (currentSid, _) = await LocalStore.loadCurrentSession(widget.agentId);
+    final store = await LocalStore.forEndpoint(widget.host, widget.port);
+    final dir = await store.directory();
+    final (currentSid, _) = await store.loadCurrentSession(widget.agentId);
     if (!await dir.exists()) {
       if (!mounted) return;
       setState(() {
@@ -75,7 +74,7 @@ class _SessionHistoryPageState extends State<SessionHistoryPage> {
       final file = File('${dir.path}/chat_$sid.jsonl');
       if (!await file.exists()) continue;
       final stat = await file.stat();
-      final records = await LocalStore.loadAll(sid);
+      final records = await store.loadAll(sid);
       if (records.isEmpty) continue;
       final (messages, _) = replayLocalRecords(records);
       if (messages.isEmpty) continue;
@@ -183,7 +182,8 @@ class _SessionReplayPageState extends State<_SessionReplayPage> {
   }
 
   Future<void> _load() async {
-    final records = await LocalStore.loadAll(widget.sid);
+    final store = await LocalStore.forEndpoint(widget.host, widget.port);
+    final records = await store.loadAll(widget.sid);
     final (messages, _) = replayLocalRecords(records);
     if (!mounted) return;
     setState(() {

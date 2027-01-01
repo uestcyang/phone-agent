@@ -5,6 +5,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import 'device_credentials.dart';
+import 'transport_routes.dart';
 
 class PaiBackendException implements Exception {
   final String message;
@@ -76,8 +77,8 @@ class PaiStreamResult {
 }
 
 class PaiLedgerClient {
-  static Uri _uri(String path, [Map<String, String>? qp]) =>
-      Uri.http('$_paiHost:$_paiPort', path, qp);
+  static String _uri(String path, [Map<String, String>? qp]) =>
+      Uri(path: path, queryParameters: qp).toString();
 
   static Future<Map<String, String>> _headers() async {
     final tok = await DeviceCredentials.load(_paiHost, _paiPort) ?? '';
@@ -96,9 +97,14 @@ class PaiLedgerClient {
     final uri = _uri('/pai/list', {'state': state, 'limit': '$limit'});
     http.Response resp;
     try {
-      resp = await http
-          .get(uri, headers: await _headers())
-          .timeout(_paiTimeout);
+      resp = await TransportRoutes.instance.requestOnce(
+        'GET',
+        _paiHost,
+        _paiPort,
+        uri,
+        headers: await _headers(),
+        timeout: _paiTimeout,
+      );
     } catch (_) {
       _fail(null);
     }
@@ -121,9 +127,14 @@ class PaiLedgerClient {
     final uri = _uri('/pai/stream', {'id': id, 'tail': '$tail'});
     http.Response resp;
     try {
-      resp = await http
-          .get(uri, headers: await _headers())
-          .timeout(_paiTimeout);
+      resp = await TransportRoutes.instance.requestOnce(
+        'GET',
+        _paiHost,
+        _paiPort,
+        uri,
+        headers: await _headers(),
+        timeout: _paiTimeout,
+      );
     } catch (_) {
       _fail(null);
     }
@@ -151,9 +162,14 @@ class PaiLedgerClient {
         : _uri('/pai/ack', {'ids': (ids ?? const []).join(',')});
     http.Response resp;
     try {
-      resp = await http
-          .get(uri, headers: await _headers())
-          .timeout(_paiTimeout);
+      resp = await TransportRoutes.instance.requestOnce(
+        'GET',
+        _paiHost,
+        _paiPort,
+        uri,
+        headers: await _headers(),
+        timeout: _paiTimeout,
+      );
     } catch (_) {
       _fail(null);
     }
@@ -172,9 +188,14 @@ class PaiLedgerClient {
     final uri = _uri('/pai/ask', {'id': id, 'role': role});
     http.Response resp;
     try {
-      resp = await http
-          .get(uri, headers: await _headers())
-          .timeout(_paiTimeout);
+      resp = await TransportRoutes.instance.requestOnce(
+        'GET',
+        _paiHost,
+        _paiPort,
+        uri,
+        headers: await _headers(),
+        timeout: _paiTimeout,
+      );
     } catch (_) {
       _fail(null);
     }
@@ -193,9 +214,14 @@ class PaiLedgerClient {
     final uri = _uri('/pai/retry', {'id': id});
     http.Response resp;
     try {
-      resp = await http
-          .get(uri, headers: await _headers())
-          .timeout(_paiTimeout);
+      resp = await TransportRoutes.instance.requestOnce(
+        'GET',
+        _paiHost,
+        _paiPort,
+        uri,
+        headers: await _headers(),
+        timeout: _paiTimeout,
+      );
     } catch (_) {
       _fail(null);
     }

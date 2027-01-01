@@ -1,10 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
+import 'dart:io' show SocketException, WebSocketException;
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
-import 'package:web_socket_channel/io.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
 import 'device_credentials.dart';
@@ -18,6 +18,25 @@ import 'push_store.dart';
 
 class WsClientRegistry {
   static final Map<String, WsClient> _clients = {};
+
+  /// Only sessions confirmed by the paired server, never pending dials.
+  static final activeRoutes = ValueNotifier<Map<String, TransportPath>>(
+    const {},
+  );
+
+  static void _setRoute(WsClient client, TransportPath? route) {
+    final id = client.agentId;
+    if (!identical(_clients[id], client) || activeRoutes.value[id] == route) {
+      return;
+    }
+    final next = Map.of(activeRoutes.value);
+    if (route == null) {
+      next.remove(id);
+    } else {
+      next[id] = route;
+    }
+    activeRoutes.value = Map.unmodifiable(next);
+  }
 
   static const MethodChannel _heartbeatChannel = MethodChannel(
     'org.phoneagent.app/heartbeat',
@@ -58,9 +77,7 @@ class WsClientRegistry {
           existing.host != host ||
           existing.port != port;
       if (changed) {
-        if (token.isNotEmpty) existing.token = token;
-        existing.host = host;
-        existing.port = port;
+        existing._bindIdentity(host, port, token);
         existing.reconnectNow();
       }
       return existing;
@@ -110,7 +127,7 @@ class WsClientRegistry {
       final ts =
           '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}:00';
       if (client.sid != null && !client.incognito.value) {
-        unawaited(LocalStore.appendUser(client.sid!, text, ts));
+        unawaited(client.store.appendUser(client.sid!, text, ts));
       }
       await client.send(text);
       return null;
@@ -159,7 +176,7 @@ class WsClient with WidgetsBindingObserver {
   String? _networkScope;
   NetworkEventOutbox get _networkOutbox {
     final scope =
-        'owner-network:${BackendIdentity.credentialKey(host, port)}:$agentId';
+        'owner-network:${BackendIdentity.credentialKey(host, port)}${store.scope}:$agentId';
     if (_networkScope != scope) {
       _networkScope = scope;
       _networkEvents = NetworkEventOutbox(scope);
@@ -286,6 +303,8 @@ class WsClient with WidgetsBindingObserver {
   final List<ConnDiagEntry> _diag = [];
 
   WebSocketChannel? _channel;
+  Uri? _attempted;
+  Timer? _sessionDeadline;
   StreamSubscription? _sub;
   Timer? _reconnectTimer;
   Timer? _heartbeatTimer;
@@ -307,7 +326,9 @@ class WsClient with WidgetsBindingObserver {
   DateTime? _pendingReconnectAt;
   int? _backoffBaseForPendingReconnect;
 
-  late final Future<void> _sidRestored;
+  late Future<void> _sidRestored;
+  late LocalStore store;
+  void Function()? onIdentityChanged;
 
   WsClient({
     required this.agentId,
@@ -320,15 +341,39 @@ class WsClient with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     status.addListener(_onStatusChanged);
     WsClientRegistry.syncForegroundToNative(_isForeground);
-    _sidRestored = _restoreSid();
+    store = LocalStore.forToken(host, port, token);
+    _sidRestored = _restoreSid(store);
   }
 
-  Future<void> _restoreSid() async {
+  void _bindIdentity(String nextHost, int nextPort, String nextToken) {
+    final next = LocalStore.forToken(nextHost, nextPort, nextToken);
+    final wasPaired = token.isNotEmpty;
+    host = nextHost;
+    port = nextPort;
+    token = nextToken;
+    if (next.scope == store.scope) return;
+    store = next;
+    sid = _savedSid = null;
+    lastSeq = _savedLastSeq = 0;
+    _sessionReady = false;
+    _lastSessionFrame = null;
+    _pendingIncognitoEnd = false;
+    _incognitoEndRetry?.cancel();
+    _turnText.clear();
+    _replaying = false;
+    incognito.value = alwaysIncognito;
+    _outbox?.clearMemory();
+    _sidRestored = _restoreSid(store);
+    if (wasPaired) onIdentityChanged?.call();
+  }
+
+  Future<void> _restoreSid(LocalStore boundStore) async {
+    if (token.isEmpty) return;
     try {
-      if (agentId == 'agent_f' && !alwaysIncognito) {}
       if (alwaysIncognito) {
-        final (_, incognitoSid, incognitoLastSeq, _, _) =
-            await LocalStore.loadIncognitoState(agentId);
+        final (_, incognitoSid, incognitoLastSeq, _, _) = await boundStore
+            .loadIncognitoState(agentId);
+        if (store != boundStore || _disposed) return;
         incognito.value = true;
         _savedSid = null;
         _savedLastSeq = 0;
@@ -336,7 +381,7 @@ class WsClient with WidgetsBindingObserver {
         lastSeq = incognitoLastSeq;
         return;
       }
-      final (savedSid, savedLastSeq) = await LocalStore.loadCurrentSession(
+      final (savedSid, savedLastSeq) = await boundStore.loadCurrentSession(
         agentId,
       );
       final (
@@ -345,9 +390,10 @@ class WsClient with WidgetsBindingObserver {
         incognitoLastSeq,
         incognitoSavedSid,
         incognitoSavedLastSeq,
-      ) = await LocalStore.loadIncognitoState(
+      ) = await boundStore.loadIncognitoState(
         agentId,
       );
+      if (store != boundStore || _disposed) return;
       if (incognitoActive) {
         incognito.value = true;
         _savedSid = incognitoSavedSid ?? savedSid;
@@ -366,7 +412,8 @@ class WsClient with WidgetsBindingObserver {
       }
 
       if (sid != null) {
-        final actualLastSeq = await LocalStore.lastFrameSeq(sid!) ?? 0;
+        final actualLastSeq = await boundStore.lastFrameSeq(sid!) ?? 0;
+        if (store != boundStore || _disposed) return;
         if (actualLastSeq < lastSeq) {
           lastSeq = actualLastSeq;
         }
@@ -399,7 +446,7 @@ class WsClient with WidgetsBindingObserver {
         state == AppLifecycleState.detached) {
       final s = sid;
       if (s != null) {
-        unawaited(LocalStore.pendingFlush(s).catchError((_) {}));
+        unawaited(store.pendingFlush(s).catchError((_) {}));
       }
     }
     final resumed = state == AppLifecycleState.resumed;
@@ -419,34 +466,31 @@ class WsClient with WidgetsBindingObserver {
     _connectNow();
   }
 
-  bool _hydratingToken = false;
+  int _tokenLoad = 0;
 
   Future<void> _hydrateTokenThenConnect() async {
-    if (_hydratingToken) return;
-    _hydratingToken = true;
+    final load = ++_tokenLoad;
+    String? disk;
     try {
-      String? disk;
-      try {
-        disk = await DeviceCredentials.load(host, port);
-      } catch (_) {
-        disk = null;
-      }
-      if (_disposed || !_wantConnected) return;
+      disk = await DeviceCredentials.load(host, port);
+    } catch (_) {
+      disk = null;
+    }
+    if (load != _tokenLoad || _disposed || !_wantConnected) return;
 
-      if (_channel != null || status.value == ConnStatus.connected) return;
-      if (token.isEmpty && disk != null && disk.isNotEmpty) token = disk;
-      if (token.isEmpty) {
-        _recordDiag(
-          kind: 'token_missing',
-          detail: '盘上无 per-device token，跳过这次握手，等配对完成后由 getOrCreate 唤醒',
-          closeCode: null,
-          closeReason: null,
-        );
-        status.value = ConnStatus.disconnected;
-        return;
-      }
-    } finally {
-      _hydratingToken = false;
+    if (_channel != null || status.value == ConnStatus.connected) return;
+    if (token.isEmpty && disk != null && disk.isNotEmpty) {
+      _bindIdentity(host, port, disk);
+    }
+    if (token.isEmpty) {
+      _recordDiag(
+        kind: 'token_missing',
+        detail: '盘上无 per-device token，跳过这次握手，等配对完成后由 getOrCreate 唤醒',
+        closeCode: null,
+        closeReason: null,
+      );
+      status.value = ConnStatus.disconnected;
+      return;
     }
     _connectNow();
   }
@@ -474,11 +518,13 @@ class WsClient with WidgetsBindingObserver {
         closeCode: null,
         closeReason: null,
       );
-      final channel = IOWebSocketChannel.connect(
+      final channel = TransportRoutes.instance.openChannel(
+        host,
+        port,
         uri,
-        headers: {'Authorization': 'Bearer $token'},
-        connectTimeout: const Duration(seconds: 8),
+        token,
       );
+      _attempted = uri;
       _channel = channel;
       _sub = channel.stream.listen(
         (data) {
@@ -510,22 +556,14 @@ class WsClient with WidgetsBindingObserver {
           .then((_) async {
             await _sidRestored;
             if (!_disposed && _wantConnected && _channel == channel) {
-              _backoffSeconds = 1;
-              TransportRoutes.instance.connected(host, port, uri);
-              final connectedRoute = TransportRoutes.instance.attemptedPath(
-                host,
-                port,
-                uri,
-              );
-              if (connectedRoute == TransportPath.vps &&
-                  _networkFallbackObserved) {
-                _recordNetworkEvent('public_recovered', 'unknown', 'vps');
-                _networkFallbackObserved = false;
-                _networkOutageAt = null;
-              }
-              status.value = ConnStatus.connected;
+              _sessionDeadline = Timer(const Duration(seconds: 12), () {
+                _handleDisconnect(
+                  channel: channel,
+                  attempted: uri,
+                  error: TimeoutException('No session'),
+                );
+              });
               _sendHello();
-              _startHeartbeat();
             }
           })
           .catchError((Object error) {
@@ -609,7 +647,32 @@ class WsClient with WidgetsBindingObserver {
             _onPong(parsed['seq'] as int?);
             return;
           case 'session':
-            final nextSid = parsed['sid'] as String?;
+            final nextSid = parsed['sid'];
+            final uri = _attempted;
+            if (nextSid is! String ||
+                !LocalStore.validSid(nextSid) ||
+                uri == null ||
+                (parsed['role'] != null && parsed['role'] != agentId)) {
+              _handleDisconnect();
+              return;
+            }
+            if (!_sessionReady) {
+              _sessionDeadline?.cancel();
+              _backoffSeconds = 1;
+              final routes = TransportRoutes.instance;
+              routes.connected(host, port, uri);
+              final route = routes.attemptedPath(host, port, uri);
+              if (route == TransportPath.vps && _networkFallbackObserved) {
+                _recordNetworkEvent('public_recovered', 'unknown', 'vps');
+                _networkFallbackObserved = false;
+                _networkOutageAt = null;
+              }
+              if (BackendIdentity.role(host, port) == agentId) {
+                WsClientRegistry._setRoute(this, route);
+              }
+              status.value = ConnStatus.connected;
+              _startHeartbeat();
+            }
             if (nextSid != sid) lastSeq = 0;
             sid = nextSid;
             _sessionReady = true;
@@ -622,7 +685,7 @@ class WsClient with WidgetsBindingObserver {
 
             if (sid != null && incognito.value) {
               unawaited(
-                LocalStore.saveIncognitoState(
+                store.saveIncognitoState(
                   agentId,
                   incognitoSid: sid,
                   lastSeq: lastSeq,
@@ -632,7 +695,7 @@ class WsClient with WidgetsBindingObserver {
               );
               if (_pendingIncognitoEnd) _sendIncognitoEnd();
             } else if (sid != null) {
-              unawaited(LocalStore.saveCurrentSession(agentId, sid!, lastSeq));
+              unawaited(store.saveCurrentSession(agentId, sid!, lastSeq));
             }
             onSession?.call(parsed);
             if (parsed['resumed'] != true) _sentPendingIds.clear();
@@ -686,7 +749,7 @@ class WsClient with WidgetsBindingObserver {
                 if (!_disposed && seqNum > lastSeq) {
                   lastSeq = seqNum;
                   unawaited(
-                    LocalStore.saveIncognitoState(
+                    store.saveIncognitoState(
                       agentId,
                       incognitoSid: sid,
                       lastSeq: lastSeq,
@@ -698,11 +761,13 @@ class WsClient with WidgetsBindingObserver {
               } else {
                 final frameSid = sid!;
                 try {
-                  await LocalStore.appendFrame(frameSid, parsed);
+                  final bound = _channel;
+                  await store.appendFrame(frameSid, parsed);
+                  if (_channel != bound) return;
                   if (!_disposed && seqNum > lastSeq) {
                     lastSeq = seqNum;
                     unawaited(
-                      LocalStore.saveCurrentSession(agentId, frameSid, lastSeq),
+                      store.saveCurrentSession(agentId, frameSid, lastSeq),
                     );
                   }
                 } catch (e) {
@@ -828,6 +893,16 @@ class WsClient with WidgetsBindingObserver {
     _consecutiveMisses = 0;
   }
 
+  void _clearChannel() {
+    _tokenLoad++;
+    _sessionReady = false;
+    _sessionDeadline?.cancel();
+    _sessionDeadline = null;
+    _attempted = null;
+    _channel = null;
+    WsClientRegistry._setRoute(this, null);
+  }
+
   void _handleDisconnect({
     WebSocketChannel? channel,
     Uri? attempted,
@@ -835,14 +910,21 @@ class WsClient with WidgetsBindingObserver {
   }) {
     if (channel != null && _channel != channel) return;
     if (attempted != null) {
+      final cause = error is WebSocketChannelException ? error.inner : error;
+      final code = channel?.closeCode;
+      final outage =
+          cause is SocketException ||
+          cause is TimeoutException ||
+          (cause is WebSocketException &&
+              const {502, 503, 504}.contains(cause.httpStatusCode)) ||
+          (error == null &&
+              const {null, 1006, 1011, 1012, 1013}.contains(code));
       final oldRoute = TransportRoutes.instance.path(host, port);
       TransportRoutes.instance.failed(
         host,
         port,
         attempted,
-        authentication: RegExp(
-          r'\b(401|403|429)\b',
-        ).hasMatch(error?.toString() ?? ''),
+        authentication: !outage,
       );
       final newRoute = TransportRoutes.instance.path(host, port);
       if (oldRoute != newRoute) {
@@ -855,7 +937,7 @@ class WsClient with WidgetsBindingObserver {
     _sub?.cancel();
     _sub = null;
     _channel?.sink.close();
-    _channel = null;
+    _clearChannel();
     if (_disposed || !_wantConnected) return;
     status.value = ConnStatus.disconnected;
     _scheduleReconnect();
@@ -911,7 +993,7 @@ class WsClient with WidgetsBindingObserver {
     _stopHeartbeat();
     _sub?.cancel();
     _channel?.sink.close();
-    _channel = null;
+    _clearChannel();
     _connectNow();
   }
 
@@ -924,7 +1006,7 @@ class WsClient with WidgetsBindingObserver {
     sid = null;
     lastSeq = 0;
     unawaited(
-      LocalStore.saveIncognitoState(
+      store.saveIncognitoState(
         agentId,
         incognitoSid: null,
         lastSeq: 0,
@@ -975,7 +1057,7 @@ class WsClient with WidgetsBindingObserver {
     lastSeq = _savedLastSeq;
     _savedSid = null;
     _savedLastSeq = 0;
-    unawaited(LocalStore.clearIncognitoState(agentId));
+    unawaited(store.clearIncognitoState(agentId));
     reconnectNow();
   }
 
@@ -989,7 +1071,7 @@ class WsClient with WidgetsBindingObserver {
     sid = null;
     lastSeq = 0;
     unawaited(
-      LocalStore.saveIncognitoState(
+      store.saveIncognitoState(
         agentId,
         incognitoSid: null,
         lastSeq: 0,
@@ -1001,14 +1083,13 @@ class WsClient with WidgetsBindingObserver {
   }
 
   void updateAddress(String newHost, int newPort) {
-    host = newHost;
-    port = newPort;
+    _bindIdentity(newHost, newPort, tokenFor(newHost, newPort));
     reconnectNow();
   }
 
   MessageOutbox _getOutbox() {
     final scope =
-        '${BackendIdentity.credentialKey(host, port)}:$agentId:${incognito.value}';
+        '${BackendIdentity.credentialKey(host, port)}${store.scope}:$agentId:${incognito.value}';
     if (_outboxScope != scope) {
       _outbox?.clearMemory();
       _outboxScope = scope;
@@ -1101,7 +1182,7 @@ class WsClient with WidgetsBindingObserver {
     _backoffBaseForPendingReconnect = null;
     _sub?.cancel();
     _channel?.sink.close();
-    _channel = null;
+    _clearChannel();
     status.value = ConnStatus.disconnected;
   }
 

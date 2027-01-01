@@ -1,49 +1,59 @@
 # Phone Agent
 
-### 用 Android 手机操作你自己的原生 AI Agent。
+**用 Android 手机把任务发给自己的 Agent，断线后回来取结果。** 手机负责提交、续接和取回文件，模型、工具和执行流程沿用你机器上的原生 CLI。
 
-Phone Agent 是一个**自托管 Android 客户端与持久任务传输层**。手机配对后，把任务交给自己主机上的 Agent CLI；网络断开后可以重连、回放消息并取回产出文件。模型、工具和 Agent 循环仍由你现有的执行器负责。
+[English](README.md) · [安装](docs/SETUP.md) · [网关](docs/GATEWAY.md) · [验收](docs/VALIDATION.md) · [安全边界](SECURITY.md) · [MIT](LICENSE)
 
-[English](README.md) · [部署说明](docs/SETUP.md) · [测试范围](docs/VALIDATION.md) · [安全边界](SECURITY.md)
+## 先跑一次断线恢复
 
-## 它解决什么
+在 Linux 或 macOS 上使用 Python 3.11+。演示用临时目录、真实本地 HTTP 和 WebSocket 连接以及模拟执行器，无需手机、模型账号或 API Key。
 
-不是再造一个聊天壳或 Agent 框架，而是把“手机下达任务 → 主机执行 → 手机接收文件”的传输与交接做扎实。
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r server/requirements.lock
+.venv/bin/python -IB tools/demo_continuity.py
+```
 
-| 场景 | 核心版机制 |
-|---|---|
-| 手机连接自己的 Agent | Flutter 客户端，显式配置服务端和原生 CLI 适配器 |
-| 切网、断线后继续 | 客户端持久发件箱、服务端持久 ACK、按序事件回放 |
-| 同一消息重投 | message-id 去重，相同 ID 的不同正文明确拒绝 |
-| 取回真正的工作产物 | 带认证的上传、下载和输出文件检查 |
-| 多设备授权 | 管理员批准配对、撤销设备、会话与文件访问隔离 |
+客户端收到持久化回执就断开。执行器完成任务后，服务在另一个端口重启。客户端恢复会话，用原消息 ID 再发一次，下载并校验产物，最后撤销配对。演示会检查执行器是否只运行了一次。
 
-**这不是在手机上运行大模型，也不是让 AI 自动点击其他手机 App。** Agent 执行在你配置的主机上。
+> PASS | paired once | resumed after restart | one execution | artifact verified | revoked
 
-任务执行中途遇到服务端重启，会被标记为中断，不会悄悄自动再执行一遍。对于付款、部署等外部副作用，传输层不能凭空提供“绝对只执行一次”的保证。
+## Core 0.2 升级了什么
 
-## 使用前提
+| 使用场景 | 实际行为 |
+| --- | --- |
+| 主入口不可用 | 可切到预先配置的备用 HTTPS 入口。认证被拒时不会换线路重试。 |
+| 想知道当前走哪条线、允许做什么 | 在「设置 → 设备与连接」查看已建立会话的线路，单独刷新设备权限。 |
+| 只允许某台手机收发文字 | 配对时加 `--text-only`。服务端拒绝附件提交、上传和下载。 |
+| 停用某台手机 | 在服务主机执行 `server/manage.py --revoke DEVICE_ID`，两条线路共用撤销结果。 |
 
-需要 Android 手机、Flutter 构建环境、Linux 或 macOS 主机上的 Python 3.11+，以及你自己的可信执行器。没有内置模型账号，不需要本项目提供的托管服务。
+## 两条远程线路，共用一个服务
 
-先按[部署说明](docs/SETUP.md)安装依赖、在本地生成管理员令牌、配置执行命令、启动服务并构建客户端。没有令牌或执行命令时启动会被拒绝。默认地址不连接任何维护者机器。
+```mermaid
+flowchart TD
+    Phone["Android · Flutter"] --> Direct["USB 本地开发"]
+    Phone --> Primary["HTTPS 主入口"]
+    Phone -.-> Backup["HTTPS 备用入口"]
+    Direct --> Core["Phone Agent Core"]
+    Primary --> Core
+    Backup --> Core
+    Core <--> State[("SQLite + 产物")]
+    Core --> Adapter["JSON 适配器"]
+    Adapter --> CLI["原生 Agent CLI"]
+```
 
-`server/native_runner.py` 提供“stdin 输入提示、stdout 返回文本”的通用 CLI 适配边界。实际模型产品的非交互参数、权限和凭据需要自行配置，本项目不宣称已经实测所有商业 Agent 产品。
+本地开发可选 USB，远程使用需配置可信 TLS 网关。两条远程线路共用同一套任务、会话、设备授权和文件。备用入口能应对单条线路故障，执行主机仍须在线。
 
-## 真实验证范围
+**收到回执意味着任务已入库。** 完成结果另行返回。重连后按顺序回放历史，重复发送相同请求会复用原回执，同一消息 ID 携带不同内容会被拒绝。执行过程中服务意外退出时，系统会标记任务中断，留给操作者核对外部影响后再决定是否重做。
 
-核心版通过了 Linux 和 macOS 各 **37 项服务端测试**、**10 项 Flutter 测试**、合成原生命令适配测试，以及 Android debug 构建。服务端测试使用真实本地 HTTP/WebSocket 连接和子进程，不以纯 mock 冒充传输链路验证。
+## 接入自己的 CLI
 
-未宣称完成真实付费模型账户或实体手机界面的完整端到端验收。本次为源码版，不附预编译 APK。
+1. 按[安装文档](docs/SETUP.md)配置服务端、构建 Android 应用。默认只连接本机。
+2. 在服务主机批准配对。远程使用可参考[网关示例](docs/GATEWAY.md)。
+3. 接入受信任的 JSON 适配器，或使用[标准输入输出适配器](server/native_runner.py)。单独限制执行器的系统权限，纯文本模式仍可触发执行器调用工具。
 
-## 公开范围
+**从 0.1 升级前**，备份状态目录并同步更新两端。旧版 TLS 客户端需要重新配对一次，新配对有独立历史。详见[升级说明](docs/SETUP.md#upgrade-from-01)。
 
-不包含私人角色、账号额度采集、基础设施修复、私人部署拓扑、运行数据和旧 Git 历史。独立核心服务端暂不实现实时语音、无痕存储和设备控制隧道。README 的能力范围以这份核心版为准，不以私人原型的全部功能充数。
+开源版提供通用单角色客户端与服务端源码。使用者自行配置执行器、凭据与签名。发布包不含托管服务、私人角色配置、设备控制隧道或预编译 APK。
 
-远程部署应自行配置 HTTPS；原生执行器不等于 OS 沙箱，应放在权限受限的用户或容器中运行。详见[安全说明](SECURITY.md)。
-
-## 相关项目
-
-[DeepMemo](https://github.com/uestcyang/deepmemo) 负责 Agent 长期语义记忆，[Coldstore](https://github.com/uestcyang/coldstore) 负责工作区冷热存储。它们是独立项目，不是启动 Phone Agent 的必装依赖。
-
-欢迎提交可复现的安装反馈、经过验证的 CLI 适配器和连接问题修复。日志必须先删除令牌、真实地址、个人目录和聊天内容。实际使用反馈比空泛的功能清单更有帮助。
+[更新记录](docs/RELEASE_NOTES_v0.2.0.md) · [参与贡献](CONTRIBUTING.md) · 相关项目 [DeepMemo](https://github.com/uestcyang/deepmemo) 和 [Coldstore](https://github.com/uestcyang/coldstore)

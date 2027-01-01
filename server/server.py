@@ -90,6 +90,14 @@ class Service:
           CREATE TABLE IF NOT EXISTS files(rel TEXT PRIMARY KEY,principal TEXT,path TEXT,name TEXT,mime TEXT,size INTEGER,digest TEXT);
           CREATE TABLE IF NOT EXISTS network_events(principal TEXT,id TEXT,payload TEXT,PRIMARY KEY(principal,id));
         ''')
+        # Preserve pre-0.2 pairings. Only the local operator chooses the scope
+        # of a new pairing. App versions and connection paths are irrelevant.
+        columns = {row[1] for row in self.db.execute('PRAGMA table_info(devices)')}
+        if 'file_transfer' not in columns:
+            self.db.execute(
+                'ALTER TABLE devices ADD COLUMN file_transfer INTEGER '
+                'NOT NULL DEFAULT 1 CHECK(file_transfer IN (0,1))'
+            )
         delivery.initialize(self.db)
         self.db.commit()
         self.pairings: dict[str, dict] = {}
@@ -104,6 +112,7 @@ class Service:
             web.get('/pair/poll', self.pair_poll),
             web.post('/pair/approve', self.pair_approve),
             web.post('/pair/revoke', self.pair_revoke),
+            web.get('/v1/access', self.access),
             web.get('/healthz', self.health), web.get('/roles', self.roles),
             web.get('/sessions', self.sessions), web.get('/ws', self.websocket),
             web.get('/tasks', self.task_list), web.get('/widget_summary', self.task_list),
@@ -111,11 +120,11 @@ class Service:
         ])
         self.app.on_cleanup.append(self.cleanup)
 
-    def identity(self, request: web.Request, *, admin=False, media=False) -> str:
+    def identity(self, request: web.Request, *, admin=False) -> str:
         header = request.headers.get('Authorization', '')
         token = header[7:] if header.startswith('Bearer ') else ''
-        if not token and media:
-            token = request.query.get('token', '')
+        if not token.isascii():
+            raise web.HTTPUnauthorized(text='Authentication required')
         if token and hmac.compare_digest(token, self.admin_token):
             return 'administrator'
         if not admin and token:
@@ -123,6 +132,30 @@ class Service:
             if row:
                 return row[0]
         raise web.HTTPUnauthorized(text='Authentication required')
+
+    def file_transfer(self, principal: str) -> bool:
+        if principal == 'administrator':
+            return True
+        row = self.db.execute(
+            'SELECT file_transfer FROM devices WHERE principal=? AND revoked=0',
+            (principal,),
+        ).fetchone()
+        return bool(row and row[0] == 1)
+
+    async def access(self, request):
+        principal = self.identity(request)
+        if principal == 'administrator':
+            raise web.HTTPForbidden(text='Use a paired device credential')
+        files = self.file_transfer(principal)
+        return web.json_response({
+            'schema': 'phone-agent/access/v1',
+            'core_version': '0.2.0',
+            'role': 'agent_a',
+            'capabilities': {
+                'submit': True, 'replay': True,
+                'upload': files, 'download': files,
+            },
+        }, headers={'Cache-Control': 'no-store'})
 
     def authorize_session(self, principal: str, sid: str):
         row = events._db_get_session_row_sync(self.db, sid)
@@ -163,24 +196,42 @@ class Service:
         self.identity(request, admin=True)
         self.gc_pairings()
         data = await request.json()
-        matches = [(k,v) for k,v in self.pairings.items() if hmac.compare_digest(v['code'], str(data.get('code', ''))) and (not data.get('pairing_id') or k == data['pairing_id'])]
+        code = data.get('code') if isinstance(data, dict) else None
+        if not isinstance(code, str) or not code.isascii():
+            raise web.HTTPBadRequest(text='Invalid pairing code')
+        matches = [(k,v) for k,v in self.pairings.items() if hmac.compare_digest(v['code'], code) and (not data.get('pairing_id') or k == data['pairing_id'])]
         if len(matches) != 1:
             raise web.HTTPBadRequest(text='Pairing code missing, expired, or ambiguous')
         _, rec = matches[0]
+        files = data.get('file_transfer', True)
+        if type(files) is not bool:
+            raise web.HTTPBadRequest(text='file_transfer must be boolean')
+        if rec['status'] != 'pending' and rec.get('file_transfer') != files:
+            raise web.HTTPConflict(text='Pairing already approved with a different scope')
         if rec['status'] == 'pending':
             token = secrets.token_urlsafe(32)
             principal = uuid.uuid4().hex
-            self.db.execute('INSERT INTO devices VALUES (?,?,0)', (hashlib.sha256(token.encode()).hexdigest(), principal))
+            self.db.execute(
+                'INSERT INTO devices(digest,principal,revoked,file_transfer) VALUES (?,?,0,?)',
+                (hashlib.sha256(token.encode()).hexdigest(), principal, int(files)),
+            )
             self.db.commit()
-            rec.update(status='approved', token=token, principal=principal)
-        return web.json_response({'ok': True, 'device_id': rec['principal']})
+            rec.update(status='approved', token=token, principal=principal, file_transfer=files)
+        return web.json_response({'ok': True, 'device_id': rec['principal'], 'file_transfer': files})
 
     async def pair_revoke(self, request):
         self.identity(request, admin=True)
         data = await request.json()
-        principal = data.get('device_id', '')
+        principal = data.get('device_id') if isinstance(data, dict) else None
+        if not isinstance(principal, str) or not self.db.execute(
+            'SELECT 1 FROM devices WHERE principal=?', (principal,)
+        ).fetchone():
+            raise web.HTTPNotFound(text='Unknown device')
         self.db.execute('UPDATE devices SET revoked=1 WHERE principal=?', (principal,))
         self.db.commit()
+        for key, pairing in list(self.pairings.items()):
+            if pairing.get('principal') == principal and principal:
+                self.pairings.pop(key)
         for sid, peers in list(self.peers.items()):
             row = events._db_get_session_row_sync(self.db, sid)
             if row and row[4] == principal:
@@ -196,7 +247,7 @@ class Service:
 
     async def health(self, request):
         self.identity(request)
-        return web.json_response({'ok': True, 'backend': 'native-command', 'model': 'configured executor', 'message_delivery': delivery.PROTOCOL, 'capabilities': {'incognito': False, 'voice': False, 'device_bridge': False, 'private_account_metrics': False}})
+        return web.json_response({'ok': True, 'backend': 'native-command', 'model': 'configured executor', 'message_delivery': delivery.PROTOCOL, 'capabilities': {'device_file_policy': True, 'incognito': False, 'voice': False, 'device_bridge': False, 'private_account_metrics': False}})
 
     async def roles(self, request):
         self.identity(request)
@@ -246,11 +297,18 @@ class Service:
 
     async def upload(self, request):
         principal = self.identity(request)
-        info = self.save_file(principal, request.headers.get('X-Filename','file.bin'), await request.read(), request.headers.get('X-Mime','application/octet-stream'))
+        if not self.file_transfer(principal):
+            raise web.HTTPForbidden(text='File transfer disabled')
+        data = await request.read()
+        if not self.file_transfer(principal):
+            raise web.HTTPForbidden(text='File transfer disabled')
+        info = self.save_file(principal, request.headers.get('X-Filename','file.bin'), data, request.headers.get('X-Mime','application/octet-stream'))
         return web.json_response({'ok': True, **info})
 
     async def download(self, request):
-        principal = self.identity(request, media=True)
+        principal = self.identity(request)
+        if not self.file_transfer(principal):
+            raise web.HTTPForbidden(text='File transfer disabled')
         try:
             row = self.lookup_file(request.path, principal)
             data = read_regular(Path(row[0]), self.root / 'uploads')
@@ -353,6 +411,8 @@ class Service:
                         attachments=msg.get('attachments') or []
                         if not isinstance(attachments,list) or len(attachments)>20:
                             raise ValueError('Invalid attachment list')
+                        if attachments and not self.file_transfer(principal):
+                            raise ValueError('File transfer disabled')
                         for item in attachments:
                             if not isinstance(item,dict):raise ValueError('Invalid attachment')
                             self.lookup_file(item.get('rel',''),principal)
@@ -390,6 +450,8 @@ class Service:
     async def execute(self,sid,principal,item,mid):
         work=private_dir(self.root/'jobs'/sid/mid)
         home=private_dir(work/'.home')
+        if item.get('attachments') and not self.file_transfer(principal):
+            raise ValueError('File transfer disabled')
         attach=[]
         for a in item.get('attachments') or []:
             row=self.lookup_file(a['rel'],principal)
@@ -415,6 +477,8 @@ class Service:
                 raise ValueError('Executor must return a JSON object with a text string')
             files=result.get('files',[])
             if not isinstance(files,list) or len(files)>20:raise ValueError('Invalid executor artifact list')
+            if not self.file_transfer(principal):
+                return result['text'], []
             published=[]
             for name in files:
                 if not isinstance(name,str):raise ValueError('Invalid artifact name')

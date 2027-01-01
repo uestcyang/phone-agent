@@ -355,20 +355,17 @@ class TaskRailStore {
     String? scope,
   }) async {
     try {
-      final uri = backendUri(
+      final resp = await TransportRoutes.instance.get(
         host,
         port,
         '/tasks/$slot${scope == null ? "" : "?scope=$scope"}',
+        headers: {
+          'Authorization':
+              "Bearer ${await DeviceCredentials.load(host, port) ?? ''}",
+        },
+        timeout: const Duration(seconds: 10),
       );
-      final resp = await http
-          .get(
-            uri,
-            headers: {
-              'Authorization':
-                  "Bearer ${await DeviceCredentials.load(host, port) ?? ''}",
-            },
-          )
-          .timeout(const Duration(seconds: 10));
+      if (resp.statusCode != 200) return null;
       final body = jsonDecode(utf8.decode(resp.bodyBytes));
       if (body is Map<String, dynamic>) return body;
     } catch (_) {}

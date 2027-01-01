@@ -5,6 +5,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'runtime_status_policy.dart';
+import 'device_credentials.dart';
 
 const String _prefCurrentSidPrefix = 'current_sid_';
 const String _prefCurrentLastSeqPrefix = 'current_last_seq_';
@@ -60,28 +61,43 @@ class LocalRecord {
 }
 
 class LocalStore {
+  final String scope;
+
+  LocalStore.forToken(String host, int port, String token)
+    : scope = DeviceCredentials.dataScope(host, port, token);
+
+  static Future<LocalStore> forEndpoint(String host, int port) async =>
+      LocalStore.forToken(
+        host,
+        port,
+        await DeviceCredentials.load(host, port) ?? '',
+      );
+
+  static bool validSid(String sid) =>
+      RegExp(r'^[a-zA-Z0-9_.-]{1,160}$').hasMatch(sid);
   static const int archiveMaxBytes = 5 * 1024 * 1024;
   static const int archiveMaxLines = 5000;
   static const int maxArchives = 5;
 
   static const int defaultLoadLimit = 200;
 
-  static Future<Directory> _dir() async {
+  Future<Directory> directory() async {
     final base = await getApplicationDocumentsDirectory();
-    final dir = Directory('${base.path}/phone_agent_chat');
+    final dir = Directory('${base.path}/phone_agent_chat$scope');
     if (!await dir.exists()) {
       await dir.create(recursive: true);
     }
     return dir;
   }
 
-  static Future<File> _fileFor(String sid) async {
-    final dir = await _dir();
+  Future<File> _fileFor(String sid) async {
+    if (!validSid(sid)) throw ArgumentError('Invalid session ID');
+    final dir = await directory();
     return File('${dir.path}/chat_$sid.jsonl');
   }
 
-  static Future<File> _archiveFile(String sid, int n) async {
-    final dir = await _dir();
+  Future<File> _archiveFile(String sid, int n) async {
+    final dir = await directory();
     return File('${dir.path}/chat_$sid.$n.jsonl');
   }
 
@@ -154,7 +170,7 @@ class LocalStore {
     return out.whereType<LocalRecord>().toList();
   }
 
-  static Future<List<LocalRecord>> loadAll(String sid, {int? limit}) async {
+  Future<List<LocalRecord>> loadAll(String sid, {int? limit}) async {
     final current = await _readNonEmptyLines(await _fileFor(sid));
     if (limit == null) {
       final archived = <String>[];
@@ -178,11 +194,11 @@ class LocalStore {
         : compacted;
   }
 
-  static Future<bool> hasMore(String sid, int loadedCount) async {
+  Future<bool> hasMore(String sid, int loadedCount) async {
     return (await loadAll(sid, limit: loadedCount + 1)).length > loadedCount;
   }
 
-  static Future<void> appendUser(
+  Future<void> appendUser(
     String sid,
     String text,
     String ts, {
@@ -191,17 +207,14 @@ class LocalStore {
     await _append(sid, LocalRecord.user(text, ts, attachments: attachments));
   }
 
-  static Future<void> appendFrame(
-    String sid,
-    Map<String, dynamic> frame,
-  ) async {
+  Future<void> appendFrame(String sid, Map<String, dynamic> frame) async {
     await _append(sid, LocalRecord.frame(frame));
   }
 
   static final Map<String, Future<void>> _appendChains = {};
 
-  static Future<void> _append(String sid, LocalRecord rec) {
-    final previous = _appendChains[sid] ?? Future<void>.value();
+  Future<void> _append(String sid, LocalRecord rec) {
+    final previous = _appendChains['$scope:$sid'] ?? Future<void>.value();
     final result = previous.then((_) async {
       final file = await _fileFor(sid);
       await file.writeAsString(
@@ -211,14 +224,14 @@ class LocalStore {
       );
       await _maybeRotate(sid, file);
     });
-    _appendChains[sid] = result.catchError((_) {});
+    _appendChains['$scope:$sid'] = result.catchError((_) {});
     return result;
   }
 
-  static Future<void> pendingFlush(String sid) =>
-      _appendChains[sid] ?? Future<void>.value();
+  Future<void> pendingFlush(String sid) =>
+      _appendChains['$scope:$sid'] ?? Future<void>.value();
 
-  static Future<int?> lastFrameSeq(String sid) async {
+  Future<int?> lastFrameSeq(String sid) async {
     final lines = await _readNonEmptyLines(await _fileFor(sid));
     for (var i = lines.length - 1; i >= 0; i--) {
       try {
@@ -231,9 +244,9 @@ class LocalStore {
     return null;
   }
 
-  static Future<void> _maybeRotate(String sid, File file) async {
+  Future<void> _maybeRotate(String sid, File file) async {
     final prefs = await SharedPreferences.getInstance();
-    final key = '$_prefLineCountPrefix$sid';
+    final key = '$_prefLineCountPrefix$sid$scope';
     final lineCount = (prefs.getInt(key) ?? 0) + 1;
     final overBytes = await file.length() >= archiveMaxBytes;
     if (!overBytes && lineCount < archiveMaxLines) {
@@ -244,8 +257,8 @@ class LocalStore {
     await prefs.setInt(key, 0);
   }
 
-  static Future<void> _rotate(String sid, File current) async {
-    final dir = await _dir();
+  Future<void> _rotate(String sid, File current) async {
+    final dir = await directory();
     final oldest = await _archiveFile(sid, maxArchives);
     if (await oldest.exists()) await oldest.delete();
     for (var n = maxArchives - 1; n >= 1; n--) {
@@ -258,38 +271,38 @@ class LocalStore {
     await current.rename('${dir.path}/chat_$sid.1.jsonl');
   }
 
-  static Future<(String?, int)> loadCurrentSession(String agentId) async {
+  Future<(String?, int)> loadCurrentSession(String agentId) async {
     final prefs = await SharedPreferences.getInstance();
     return (
-      prefs.getString('$_prefCurrentSidPrefix$agentId'),
-      prefs.getInt('$_prefCurrentLastSeqPrefix$agentId') ?? 0,
+      prefs.getString('$_prefCurrentSidPrefix$agentId$scope'),
+      prefs.getInt('$_prefCurrentLastSeqPrefix$agentId$scope') ?? 0,
     );
   }
 
-  static Future<void> saveCurrentSession(
+  Future<void> saveCurrentSession(
     String agentId,
     String sid,
     int lastSeq,
   ) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('$_prefCurrentSidPrefix$agentId', sid);
-    await prefs.setInt('$_prefCurrentLastSeqPrefix$agentId', lastSeq);
+    await prefs.setString('$_prefCurrentSidPrefix$agentId$scope', sid);
+    await prefs.setInt('$_prefCurrentLastSeqPrefix$agentId$scope', lastSeq);
   }
 
-  static Future<(bool, String?, int, String?, int)> loadIncognitoState(
+  Future<(bool, String?, int, String?, int)> loadIncognitoState(
     String agentId,
   ) async {
     final prefs = await SharedPreferences.getInstance();
     return (
-      prefs.getBool('$_prefIncognitoActivePrefix$agentId') ?? false,
-      prefs.getString('$_prefIncognitoSidPrefix$agentId'),
-      prefs.getInt('$_prefIncognitoLastSeqPrefix$agentId') ?? 0,
-      prefs.getString('$_prefIncognitoSavedSidPrefix$agentId'),
-      prefs.getInt('$_prefIncognitoSavedLastSeqPrefix$agentId') ?? 0,
+      prefs.getBool('$_prefIncognitoActivePrefix$agentId$scope') ?? false,
+      prefs.getString('$_prefIncognitoSidPrefix$agentId$scope'),
+      prefs.getInt('$_prefIncognitoLastSeqPrefix$agentId$scope') ?? 0,
+      prefs.getString('$_prefIncognitoSavedSidPrefix$agentId$scope'),
+      prefs.getInt('$_prefIncognitoSavedLastSeqPrefix$agentId$scope') ?? 0,
     );
   }
 
-  static Future<void> saveIncognitoState(
+  Future<void> saveIncognitoState(
     String agentId, {
     required String? incognitoSid,
     required int lastSeq,
@@ -297,49 +310,52 @@ class LocalStore {
     required int savedLastSeq,
   }) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool('$_prefIncognitoActivePrefix$agentId', true);
+    await prefs.setBool('$_prefIncognitoActivePrefix$agentId$scope', true);
     if (incognitoSid == null) {
-      await prefs.remove('$_prefIncognitoSidPrefix$agentId');
+      await prefs.remove('$_prefIncognitoSidPrefix$agentId$scope');
     } else {
-      await prefs.setString('$_prefIncognitoSidPrefix$agentId', incognitoSid);
+      await prefs.setString(
+        '$_prefIncognitoSidPrefix$agentId$scope',
+        incognitoSid,
+      );
     }
-    await prefs.setInt('$_prefIncognitoLastSeqPrefix$agentId', lastSeq);
+    await prefs.setInt('$_prefIncognitoLastSeqPrefix$agentId$scope', lastSeq);
     if (savedSid == null) {
-      await prefs.remove('$_prefIncognitoSavedSidPrefix$agentId');
+      await prefs.remove('$_prefIncognitoSavedSidPrefix$agentId$scope');
     } else {
-      await prefs.setString('$_prefIncognitoSavedSidPrefix$agentId', savedSid);
+      await prefs.setString(
+        '$_prefIncognitoSavedSidPrefix$agentId$scope',
+        savedSid,
+      );
     }
     await prefs.setInt(
-      '$_prefIncognitoSavedLastSeqPrefix$agentId',
+      '$_prefIncognitoSavedLastSeqPrefix$agentId$scope',
       savedLastSeq,
     );
   }
 
-  static Future<void> clearIncognitoState(String agentId) async {
+  Future<void> clearIncognitoState(String agentId) async {
     final prefs = await SharedPreferences.getInstance();
     await Future.wait([
-      prefs.remove('$_prefIncognitoActivePrefix$agentId'),
-      prefs.remove('$_prefIncognitoSidPrefix$agentId'),
-      prefs.remove('$_prefIncognitoLastSeqPrefix$agentId'),
-      prefs.remove('$_prefIncognitoSavedSidPrefix$agentId'),
-      prefs.remove('$_prefIncognitoSavedLastSeqPrefix$agentId'),
+      prefs.remove('$_prefIncognitoActivePrefix$agentId$scope'),
+      prefs.remove('$_prefIncognitoSidPrefix$agentId$scope'),
+      prefs.remove('$_prefIncognitoLastSeqPrefix$agentId$scope'),
+      prefs.remove('$_prefIncognitoSavedSidPrefix$agentId$scope'),
+      prefs.remove('$_prefIncognitoSavedLastSeqPrefix$agentId$scope'),
     ]);
   }
 
-  static Future<void> saveSessionsCache(
-    String agentId,
-    List<dynamic> sessions,
-  ) async {
+  Future<void> saveSessionsCache(String agentId, List<dynamic> sessions) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(
-      '$_prefSessionsCachePrefix$agentId',
+      '$_prefSessionsCachePrefix$agentId$scope',
       jsonEncode(sessions),
     );
   }
 
-  static Future<List<dynamic>> loadSessionsCache(String agentId) async {
+  Future<List<dynamic>> loadSessionsCache(String agentId) async {
     final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString('$_prefSessionsCachePrefix$agentId');
+    final raw = prefs.getString('$_prefSessionsCachePrefix$agentId$scope');
     if (raw == null) return [];
     try {
       return jsonDecode(raw) as List<dynamic>;
@@ -348,23 +364,23 @@ class LocalStore {
     }
   }
 
-  static Future<void> saveDraft(String agentId, String text) async {
+  Future<void> saveDraft(String agentId, String text) async {
     final prefs = await SharedPreferences.getInstance();
     if (text.isEmpty) {
-      await prefs.remove('$_prefDraftPrefix$agentId');
+      await prefs.remove('$_prefDraftPrefix$agentId$scope');
     } else {
-      await prefs.setString('$_prefDraftPrefix$agentId', text);
+      await prefs.setString('$_prefDraftPrefix$agentId$scope', text);
     }
   }
 
-  static Future<String?> loadDraft(String agentId) async {
+  Future<String?> loadDraft(String agentId) async {
     final prefs = await SharedPreferences.getInstance();
-    return prefs.getString('$_prefDraftPrefix$agentId');
+    return prefs.getString('$_prefDraftPrefix$agentId$scope');
   }
 
-  static Future<void> clearDraft(String agentId) async {
+  Future<void> clearDraft(String agentId) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.remove('$_prefDraftPrefix$agentId');
+    await prefs.remove('$_prefDraftPrefix$agentId$scope');
   }
 
   static Future<String?> loadLastAgentId() async {

@@ -46,6 +46,8 @@ class _ChatSearchPageState extends State<ChatSearchPage> {
 
   Future<void> _load() async {
     final index = await GlobalSearchIndex.build(
+      host: widget.host ?? '',
+      port: widget.port ?? 0,
       onProgress: (done, total) {
         if (!mounted) return;
         setState(() {
@@ -395,8 +397,9 @@ class _ChatSearchPageState extends State<ChatSearchPage> {
         spans.add(TextSpan(text: window.substring(cursor)));
         break;
       }
-      if (next > cursor)
+      if (next > cursor) {
         spans.add(TextSpan(text: window.substring(cursor, next)));
+      }
       spans.add(
         TextSpan(
           text: window.substring(next, next + queryLower.length),
@@ -461,7 +464,11 @@ class _HitReplayPageState extends State<_HitReplayPage> {
   }
 
   Future<void> _load() async {
-    final msgs = await GlobalSearchIndex.messagesOf(widget.sid);
+    final msgs = await GlobalSearchIndex.messagesOf(
+      widget.sid,
+      widget.host,
+      widget.port,
+    );
     if (!mounted) return;
     setState(() {
       _messages = msgs;

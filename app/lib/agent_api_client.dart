@@ -47,27 +47,39 @@ class AgentApiClient {
       final prefs = await SharedPreferences.getInstance();
       sessionId = prefs.getString(_sessionIdPrefKey);
       if (sessionId != null) {
-        final r = await http
-            .get(_uri('/api/sessions/$sessionId'), headers: _authHeaders)
-            .timeout(const Duration(seconds: 8));
-        if (r.statusCode != 200) sessionId = null;
+        final r = await TransportRoutes.instance.get(
+          spec.host,
+          spec.port,
+          '/api/sessions/$sessionId',
+          headers: _authHeaders,
+        );
+        if (r.statusCode == 404) {
+          sessionId = null;
+        } else if (r.statusCode != 200) {
+          sessionId = null;
+          status.value = ConnStatus.disconnected;
+          return;
+        }
       }
       if (sessionId == null) {
-        final r = await http
-            .post(
-              _uri('/api/sessions'),
-              headers: {..._authHeaders, 'Content-Type': 'application/json'},
-              body: jsonEncode({
-                'title': 'phone_agent_app ${spec.displayName}',
-              }),
-            )
-            .timeout(const Duration(seconds: 10));
+        final r = await TransportRoutes.instance.requestOnce(
+          'POST',
+          spec.host,
+          spec.port,
+          '/api/sessions',
+          headers: {..._authHeaders, 'Content-Type': 'application/json'},
+          body: utf8.encode(
+            jsonEncode({'title': 'phone_agent_app ${spec.displayName}'}),
+          ),
+          timeout: const Duration(seconds: 10),
+        );
         if (r.statusCode == 201 || r.statusCode == 200) {
           final obj = jsonDecode(r.body) as Map<String, dynamic>;
           sessionId =
               (obj['session'] as Map<String, dynamic>?)?['id'] as String?;
-          if (sessionId != null)
+          if (sessionId != null) {
             await prefs.setString(_sessionIdPrefKey, sessionId!);
+          }
         }
       }
       status.value = sessionId != null
@@ -113,9 +125,13 @@ class AgentApiClient {
     final runId = _currentRunId;
     if (runId == null) return false;
     try {
-      final r = await http
-          .post(_uri('/v1/runs/$runId/stop'), headers: _authHeaders)
-          .timeout(const Duration(seconds: 8));
+      final r = await TransportRoutes.instance.requestOnce(
+        'POST',
+        spec.host,
+        spec.port,
+        '/v1/runs/$runId/stop',
+        headers: _authHeaders,
+      );
       return r.statusCode == 200;
     } catch (_) {
       return false;
@@ -131,7 +147,7 @@ class AgentApiClient {
       final req = http.Request(
         'POST',
         _uri('/api/sessions/$sessionId/chat/stream'),
-      );
+      )..followRedirects = false;
       req.headers.addAll({..._authHeaders, 'Content-Type': 'application/json'});
       req.body = jsonEncode({'message': text});
       final streamed = await client

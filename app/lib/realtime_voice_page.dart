@@ -6,7 +6,6 @@ import 'dart:convert';
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:web_socket_channel/io.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
 import 'device_credentials.dart';
@@ -238,14 +237,16 @@ class _RealtimeVoicePageState extends State<RealtimeVoicePage> {
     }
     _voiceToken = token;
     try {
-      final channel = IOWebSocketChannel.connect(
+      final channel = TransportRoutes.instance.openChannel(
+        widget.host,
+        widget.port,
         TransportRoutes.instance.uri(
           widget.host,
           widget.port,
           '/ws',
           websocket: true,
         ),
-        headers: {'Authorization': 'Bearer $token'},
+        token,
       );
       _voiceWs = channel;
       _voiceSub = channel.stream.listen(

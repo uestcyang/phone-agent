@@ -102,14 +102,12 @@ class AgentRegistry {
           final m = raw.cast<String, dynamic>();
           final name = m['name'] as String?;
           if (name == null || name == 'agent_cron') continue;
-          final port = (m['port'] as num?)?.toInt();
           final alive = m['alive'] == true;
           final existing = byId[name];
           if (existing == null) continue;
 
           final srvModel = m['model'] as String?;
           byId[name] = existing.copyWith(
-            port: port,
             alive: alive,
             model: (srvModel != null && srvModel.isNotEmpty) ? srvModel : null,
           );

@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'constants.dart';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
@@ -163,6 +162,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       _thinking = cachedBusy;
       _busyBanner = cachedBusy;
     }
+    _ws.onIdentityChanged = _clearPreviousIdentity;
     _ws.onMessage = _handleMessage;
     _ws.onSession = _handleSession;
     _ws.onReplayStart = (_) => _inReplay = true;
@@ -217,10 +217,41 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     }
   }
 
+  void _clearPreviousIdentity() {
+    if (!mounted) return;
+    _draftDebounce?.cancel();
+    setState(() {
+      _sid = null;
+      _messages.clear();
+      _pendingTools.clear();
+      _msgKeys.clear();
+      _pendingAttachments.clear();
+      _pendingSharedFiles.clear();
+      _pendingPathHints.clear();
+      _shareIds.clear();
+      _quotedText = null;
+      _hasMoreHistory = false;
+      _thinking = _busyBanner = false;
+      _inputCtrl.clear();
+    });
+    _draftDebounce?.cancel();
+  }
+
   Future<void> _restoreDraft() async {
-    final shared = await SharedDraftStore.load(_agentId);
-    final draft = shared?.text ?? await LocalStore.loadDraft(_agentId);
-    if (!mounted || _ws.incognito.value) return;
+    final (host, port) = await loadServerAddress(
+      _agentId,
+      widget.agent.host,
+      widget.agent.port,
+    );
+    final store = await LocalStore.forEndpoint(host, port);
+    final shared = await SharedDraftStore.load('$_agentId${store.scope}');
+    final draft = shared?.text ?? await store.loadDraft(_agentId);
+    if (!mounted ||
+        _ws.incognito.value ||
+        store.scope !=
+            DeviceCredentials.dataScope(host, port, tokenFor(host, port))) {
+      return;
+    }
     if (shared != null) {
       setState(() {
         _pendingSharedFiles.addAll(shared.files);
@@ -250,8 +281,9 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
           .toList(),
       quotedText: _quotedText,
     );
-    await SharedDraftStore.save(_agentId, snapshot);
-    await LocalStore.saveDraft(_agentId, snapshot.text);
+    final store = _ws.store;
+    await SharedDraftStore.save('$_agentId${store.scope}', snapshot);
+    await store.saveDraft(_agentId, snapshot.text);
   }
 
   Future<void> _openSharedDraft(AgentSpec agent, IncomingShare share) async {
@@ -380,28 +412,29 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       widget.agent.host,
       widget.agent.port,
     );
-    final (savedSid, savedLastSeq) = await LocalStore.loadCurrentSession(
-      _agentId,
-    );
+    final store = await LocalStore.forEndpoint(host, port);
+    final (savedSid, _) = await store.loadCurrentSession(_agentId);
     _loadedLimit = LocalStore.defaultLoadLimit;
     var initial = <ChatMessage>[];
     var pending = Queue<ChatMessage>();
     var hasMore = false;
     if (savedSid != null) {
-      final records = await LocalStore.loadAll(savedSid, limit: _loadedLimit);
+      final records = await store.loadAll(savedSid, limit: _loadedLimit);
       (initial, pending) = replayLocalRecords(records);
-      hasMore = await LocalStore.hasMore(savedSid, records.length);
+      hasMore = await store.hasMore(savedSid, records.length);
     }
-    final savedPush = await loadSavedPush();
-    if (!mounted) return;
+    final savedPush = store.scope.isEmpty ? await loadSavedPush() : null;
+    if (!mounted ||
+        store.scope !=
+            DeviceCredentials.dataScope(host, port, tokenFor(host, port))) {
+      return;
+    }
     final addressChanged = host != _ws.host || port != _ws.port;
     setState(() {
       _host = host;
       _port = port;
       _sid = savedSid;
 
-      _ws.sid ??= savedSid;
-      if (_ws.lastSeq < savedLastSeq) _ws.lastSeq = savedLastSeq;
       _messages
         ..clear()
         ..addAll(initial);
@@ -437,11 +470,12 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     final sid = _sid;
     if (sid == null || _loadingMore || !_hasMoreHistory) return;
     setState(() => _loadingMore = true);
+    final store = _ws.store;
     _loadedLimit += LocalStore.defaultLoadLimit;
-    final records = await LocalStore.loadAll(sid, limit: _loadedLimit);
+    final records = await store.loadAll(sid, limit: _loadedLimit);
     final (initial, pending) = replayLocalRecords(records);
-    final hasMore = await LocalStore.hasMore(sid, records.length);
-    if (!mounted) return;
+    final hasMore = await store.hasMore(sid, records.length);
+    if (store != _ws.store || !mounted) return;
     setState(() {
       _messages
         ..clear()
@@ -473,6 +507,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
 
     _saveDraftNow();
 
+    _ws.onIdentityChanged = null;
     _ws.onMessage = null;
     _ws.onSession = null;
     _ws.onReplayStart = null;
@@ -493,11 +528,12 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     final newSid = json['sid'] as String;
     final busy = json['busy'] == true;
     if (newSid != _sid) {
+      final store = _ws.store;
       _loadedLimit = LocalStore.defaultLoadLimit;
-      final records = await LocalStore.loadAll(newSid, limit: _loadedLimit);
+      final records = await store.loadAll(newSid, limit: _loadedLimit);
       final (initial, pending) = replayLocalRecords(records);
-      final hasMore = await LocalStore.hasMore(newSid, records.length);
-      if (!mounted) return;
+      final hasMore = await store.hasMore(newSid, records.length);
+      if (!mounted || store != _ws.store || newSid != _ws.sid) return;
       setState(() {
         _sid = newSid;
         _messages
@@ -754,6 +790,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
 
   Future<void> _performSend() async {
     if (_uploading) return;
+    final store = _ws.store;
     if (_ws.status.value != ConnStatus.connected) {
       ScaffoldMessenger.of(
         context,
@@ -770,6 +807,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
           if (!await file.exists()) {
             throw StateError('${shared.name} 已不可读取，请重新分享');
           }
+          if (store != _ws.store) return;
           if (_pathOnlyMode && shared.size > _kDirectUploadMaxBytes) {
             hints.add({
               'name': shared.name,
@@ -782,7 +820,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
               await uploadFile(
                 host: _host,
                 port: _port,
-                token: tokenFor(_host, _port),
+                token: _ws.token,
                 file: file,
                 filename: shared.name,
                 mime: shared.mime,
@@ -790,7 +828,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
             );
           }
         }
-        if (!mounted) return;
+        if (!mounted || store != _ws.store) return;
         if (_ws.status.value != ConnStatus.connected) {
           throw StateError('连接已断开，草稿已保留');
         }
@@ -838,7 +876,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       }
       return;
     }
-    if (!mounted) return;
+    if (!mounted || store != _ws.store) return;
 
     setState(() {
       collapseTurns(_messages, includeRunning: true);
@@ -854,7 +892,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     _scrollToBottom(instant: true);
 
     if (_sid != null && !_ws.incognito.value) {
-      unawaited(LocalStore.appendUser(_sid!, text, ts, attachments: attJson));
+      unawaited(store.appendUser(_sid!, text, ts, attachments: attJson));
     }
 
     if (wasThinking) {
@@ -864,8 +902,10 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     _inputCtrl.clear();
 
     _draftDebounce?.cancel();
-    unawaited(LocalStore.clearDraft(_agentId));
-    unawaited(SharedDraftStore.save(_agentId, const SharedDraft()));
+    unawaited(store.clearDraft(_agentId));
+    unawaited(
+      SharedDraftStore.save('$_agentId${store.scope}', const SharedDraft()),
+    );
   }
 
   void _stop() {

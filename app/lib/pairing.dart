@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:developer' as developer;
 
 import 'device_credentials.dart';
 import 'backend_identity.dart';
@@ -66,10 +65,14 @@ class PairingManager {
     String key,
   ) async {
     try {
-      final reqResp = await TransportRoutes.instance.get(
+      final routes = TransportRoutes.instance;
+      final via = routes.path(host, port);
+      final reqResp = await routes.requestOnce(
+        'GET',
         host,
         port,
         '/pair/request',
+        via: via,
       );
       if (reqResp.statusCode != 200) return null;
       final reqJson = jsonDecode(reqResp.body) as Map<String, dynamic>;
@@ -87,20 +90,18 @@ class PairingManager {
         expiresAt: expiresAt,
       );
       _notify();
-      developer.log(
-        '配对码($displayName @ $host:$port): $code，有效期 ${expiresIn}s',
-        name: 'pairing',
-      );
 
       while (DateTime.now().isBefore(expiresAt)) {
         await Future.delayed(const Duration(seconds: 4));
         try {
-          final pollResp = await TransportRoutes.instance.get(
+          final pollResp = await routes.requestOnce(
+            'GET',
             host,
             port,
-            '/pair/poll?pairing_id=$pairingId',
+            '/pair/poll?pairing_id=${Uri.encodeQueryComponent(pairingId)}',
+            via: via,
           );
-          if (pollResp.statusCode != 200) continue;
+          if (pollResp.statusCode != 200) break;
           final pollJson = jsonDecode(pollResp.body) as Map<String, dynamic>;
           if (pollJson['status'] == 'approved') {
             final token = pollJson['token'] as String;

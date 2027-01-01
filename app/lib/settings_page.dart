@@ -3,10 +3,10 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:http/http.dart' as http;
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'access_card.dart';
 import 'agent_registry.dart';
 import 'avatar_store.dart';
 import 'avatar_widgets.dart';
@@ -98,8 +98,10 @@ class _SettingsPageState extends State<SettingsPage> {
     await AgentAvatarStore.loadAll(_agents.map((s) => s.id));
   }
 
+  int _pairingRevision = 0;
+
   void _onPairingChanged() {
-    if (mounted) setState(() {});
+    if (mounted) setState(() => _pairingRevision++);
   }
 
   Future<void> _loadVersionInfo() async {
@@ -173,25 +175,26 @@ class _SettingsPageState extends State<SettingsPage> {
     final host = _hostCtrl.text.trim();
     final port = int.tryParse(_portCtrl.text.trim()) ?? kDefaultPort;
     try {
-      final resp = await http
-          .get(
-            backendUri(host, port, '/healthz'),
-            headers: {'Authorization': 'Bearer ${tokenFor(host, port)}'},
-          )
-          .timeout(const Duration(seconds: 8));
+      final token = await DeviceCredentials.load(host, port);
+      final resp = await TransportRoutes.instance.get(
+        host, port, '/healthz',
+        headers: {if (token != null && token.isNotEmpty) 'Authorization': 'Bearer $token'},
+      );
       Map<String, dynamic>? parsed;
       try {
         parsed = jsonDecode(resp.body) as Map<String, dynamic>;
       } catch (_) {}
       if (!mounted) return;
       setState(() {
-        _testResult = '${resp.statusCode}\n${resp.body}';
+        _testResult = resp.statusCode == 200 && parsed?['ok'] == true
+            ? '服务正常'
+            : '连接未确认 · HTTP ${resp.statusCode}';
         _healthJson = parsed;
       });
-    } catch (e) {
+    } catch (_) {
       if (!mounted) return;
       setState(() {
-        _testResult = '请求失败: $e';
+        _testResult = '连接失败，请检查服务地址与网络';
       });
     } finally {
       if (mounted) {
@@ -227,8 +230,16 @@ class _SettingsPageState extends State<SettingsPage> {
   Widget build(BuildContext context) {
     final pairing = _buildPairingSection(context);
     final battery = _buildBatteryOptimizationSection(context);
+    final spec = _specFor(_resolveAdvAgentId());
     final sections = <Widget>[
       ?pairing,
+      AccessCard(
+        agentId: spec.id,
+        host: widget.ws?.host ?? widget.initialHost ?? spec.host,
+        port: widget.ws?.port ?? widget.initialPort ?? spec.port,
+        version: _versionLabel,
+        revision: _pairingRevision,
+      ),
       ?battery,
       _buildAvatarsSection(context),
       _buildBackgroundSection(context),
@@ -242,16 +253,6 @@ class _SettingsPageState extends State<SettingsPage> {
         children: [
           for (final s in sections)
             Padding(padding: const EdgeInsets.only(bottom: 16), child: s),
-          if (_versionLabel != null)
-            Center(
-              child: Text(
-                '版本 $_versionLabel',
-                style: TextStyle(
-                  fontSize: 12,
-                  color: Theme.of(context).colorScheme.outline,
-                ),
-              ),
-            ),
         ],
       ),
     );

@@ -29,6 +29,7 @@ class MainActivity : FlutterActivity() {
     private var incomingShareId: String? = null
 
     companion object {
+        private const val REQ_SAVE_ATTACHMENT = 7003
         private const val REQ_NOTIFICATION_PERMISSION = 7001
         const val REQ_REALTIME_AUDIO = 7002
     }
@@ -92,32 +93,12 @@ class MainActivity : FlutterActivity() {
 
         MethodChannel(messenger, dlChannel).setMethodCallHandler { call, result ->
             when (call.method) {
-                "download" -> {
-                    val url = call.argument<String>("url")
-                    val filename = call.argument<String>("filename")
-
-
-                    val token = call.argument<String>("token")
-                    if (url == null || filename == null) {
-                        result.error("bad_args", "url/filename required", null)
-                        return@setMethodCallHandler
-                    }
-                    try {
-                        val dm = getSystemService(Context.DOWNLOAD_SERVICE) as android.app.DownloadManager
-                        val request = android.app.DownloadManager.Request(android.net.Uri.parse(url))
-                            .setTitle(filename)
-                            .setNotificationVisibility(android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                            .setDestinationInExternalPublicDir(android.os.Environment.DIRECTORY_DOWNLOADS, filename)
-                            .setAllowedOverMetered(true)
-                            .setAllowedOverRoaming(true)
-                        if (!token.isNullOrEmpty()) {
-                            request.addRequestHeader("Authorization", "Bearer $token")
-                        }
-                        result.success(dm.enqueue(request))
-                    } catch (e: Exception) {
-                        result.error("download_failed", e.message, null)
-                    }
-                }
+                "download" -> download(
+                    call.argument<String>("url"),
+                    call.argument<String>("filename"),
+                    call.argument<String>("token"),
+                    result
+                )
                 else -> result.notImplemented()
             }
         }
@@ -269,7 +250,95 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private var pendingDownload: MethodChannel.Result? = null
+    private var awaitingDestination: java.io.File? = null
+
+    private fun finishDownload(saved: Boolean) {
+        val result = pendingDownload ?: return
+        pendingDownload = null
+        awaitingDestination?.delete()
+        awaitingDestination = null
+        // Dart awaits an integer completion value, with no DownloadManager lookup.
+        if (saved) result.success(android.os.SystemClock.elapsedRealtime())
+        else result.error("download_failed", "Could not save attachment", null)
+    }
+
+    private fun download(url: String?, filename: String?, token: String?, result: MethodChannel.Result) {
+        if (url.isNullOrEmpty() || filename.isNullOrBlank() || token.isNullOrEmpty()) {
+            result.error("bad_args", "A paired download is required", null)
+            return
+        }
+        if (pendingDownload != null) {
+            result.error("busy", "A download is already running", null)
+            return
+        }
+        val name = filename.replace(Regex("""[/\\\p{Cntrl}\p{Cf}]"""), "_")
+            .trim().trim('.').take(128).ifBlank { "attachment.bin" }
+        pendingDownload = result
+        val app = applicationContext
+        AttachmentDownload.worker.execute {
+            try {
+                val file = AttachmentDownload.fetch(url, token, app.cacheDir)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    try {
+                        AttachmentDownload.publish(app.contentResolver, file, name)
+                    } finally {
+                        file.delete()
+                    }
+                    runOnUiThread { finishDownload(true) }
+                } else {
+                    runOnUiThread {
+                        if (pendingDownload !== result || isFinishing || isDestroyed) {
+                            file.delete()
+                            finishDownload(false)
+                            return@runOnUiThread
+                        }
+                        awaitingDestination = file
+                        try {
+                            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                type = "application/octet-stream"
+                                putExtra(Intent.EXTRA_TITLE, name)
+                            }, REQ_SAVE_ATTACHMENT)
+                        } catch (_: Exception) {
+                            finishDownload(false)
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                runOnUiThread { finishDownload(false) }
+            }
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode != REQ_SAVE_ATTACHMENT) {
+            super.onActivityResult(requestCode, resultCode, data)
+            return
+        }
+        val file = awaitingDestination ?: return
+        val target = data?.data
+        if (resultCode != RESULT_OK || target == null) {
+            finishDownload(false)
+            return
+        }
+        awaitingDestination = null
+        val resolver = applicationContext.contentResolver
+        AttachmentDownload.worker.execute {
+            val saved = try {
+                AttachmentDownload.copy(resolver, file, target)
+                true
+            } catch (_: Exception) {
+                false
+            } finally {
+                file.delete()
+            }
+            runOnUiThread { finishDownload(saved) }
+        }
+    }
+
     override fun onDestroy() {
+        if (awaitingDestination != null) finishDownload(false)
         draftDictationBridge?.dispose()
         draftDictationBridge = null
         realtimeVoiceBridge?.dispose()

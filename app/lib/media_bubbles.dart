@@ -96,7 +96,11 @@ class _MediaAttachmentBubbleState extends State<MediaAttachmentBubble> {
 
   @override
   Widget build(BuildContext context) {
-    final state = MediaDownloadQueue.instance.stateFor(widget.att);
+    final state = MediaDownloadQueue.instance.stateFor(
+      widget.att,
+      widget.host,
+      widget.port,
+    );
     final done =
         state.status == MediaDownloadStatus.done && state.localPath != null;
     final failed = state.status == MediaDownloadStatus.failed;

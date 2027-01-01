@@ -21,3 +21,8 @@ app/android/gradlew
 app/android/gradlew.bat
 app/android/gradle/wrapper/gradle-wrapper.jar
 app/android/app/src/main/jniLibs/
+
+app/android/app/src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java
+*.apk
+*.aab
+app/android/.kotlin/

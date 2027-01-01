@@ -17,20 +17,24 @@ Future<String> transcribeDraftAudio({
   final own = client == null;
   final uploader = client ?? http.Client();
   try {
-    final response = await uploader
-        .post(
-          backendUri(host, port, '/upload', upload: true),
-          headers: {
-            'Authorization': 'Bearer $token',
-            'X-Filename':
-                'demo_legacy-dictation-v1-${DateTime.now().microsecondsSinceEpoch}.m4a',
-            'X-Mime': 'audio/mp4',
-            'X-Draft-Dictation': '1',
-            'Content-Type': 'application/octet-stream',
-          },
-          body: await file.readAsBytes(),
-        )
-        .timeout(const Duration(minutes: 16));
+    final response = await TransportRoutes.instance.requestOnce(
+      'POST',
+      host,
+      port,
+      '/upload',
+      upload: true,
+      client: uploader,
+      headers: {
+        'Authorization': 'Bearer $token',
+        'X-Filename':
+            'demo_legacy-dictation-v1-${DateTime.now().microsecondsSinceEpoch}.m4a',
+        'X-Mime': 'audio/mp4',
+        'X-Draft-Dictation': '1',
+        'Content-Type': 'application/octet-stream',
+      },
+      body: await file.readAsBytes(),
+      timeout: const Duration(minutes: 16),
+    );
     final body =
         jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
     if (response.statusCode != 200 || body['ok'] != true) {
@@ -44,12 +48,16 @@ Future<String> transcribeDraftAudio({
       }
       final deadline = DateTime.now().add(const Duration(minutes: 16));
       while (DateTime.now().isBefore(deadline)) {
-        final result = await uploader
-            .get(
-              backendUri(host, port, '$rel.dictation.json', upload: true),
-              headers: {'Authorization': 'Bearer $token'},
-            )
-            .timeout(const Duration(seconds: 10));
+        final result = await TransportRoutes.instance.requestOnce(
+          'GET',
+          host,
+          port,
+          '$rel.dictation.json',
+          upload: true,
+          client: uploader,
+          headers: {'Authorization': 'Bearer $token'},
+          timeout: const Duration(seconds: 10),
+        );
         if (result.statusCode == 200) {
           final transcript =
               jsonDecode(utf8.decode(result.bodyBytes)) as Map<String, dynamic>;
@@ -78,12 +86,13 @@ Future<bool> supportsDraftTranscription({
   required String token,
 }) async {
   try {
-    final response = await http
-        .get(
-          backendUri(host, port, '/healthz'),
-          headers: {'Authorization': 'Bearer $token'},
-        )
-        .timeout(const Duration(seconds: 4));
+    final response = await TransportRoutes.instance.get(
+      host,
+      port,
+      '/healthz',
+      headers: {'Authorization': 'Bearer $token'},
+      timeout: const Duration(seconds: 4),
+    );
     final body =
         jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
     return response.statusCode == 200 &&
@@ -118,16 +127,19 @@ Future<Uint8List> fetchRealtimeVoiceAudio({
 }) async {
   http.Response response;
   try {
-    response = await http
-        .post(
-          realtimeVoiceTtsUri(host, port),
-          headers: {
-            'Authorization': 'Bearer $token',
-            'Content-Type': 'application/json; charset=utf-8',
-          },
-          body: jsonEncode({'text': text}),
-        )
-        .timeout(const Duration(seconds: 5));
+    response = await TransportRoutes.instance.requestOnce(
+      'POST',
+      host,
+      port,
+      '/voice/tts',
+      upload: true,
+      headers: {
+        'Authorization': 'Bearer $token',
+        'Content-Type': 'application/json; charset=utf-8',
+      },
+      body: utf8.encode(jsonEncode({'text': text})),
+      timeout: const Duration(seconds: 5),
+    );
   } catch (e) {
     throw UploadException('语音合成失败(网络): $e');
   }
@@ -155,30 +167,29 @@ Future<ChatAttachment> uploadFile({
   required String mime,
   http.Client? client,
 }) async {
-  final uri = backendUri(host, port, '/upload', upload: true);
   final bytes = await file.readAsBytes();
   http.Response resp;
-  final ownClient = client == null;
-  final uploader = client ?? http.Client();
 
   final seconds = (30 + (bytes.length / (64 * 1024)).ceil()).clamp(120, 600);
   try {
-    resp = await uploader
-        .post(
-          uri,
-          headers: {
-            'Authorization': 'Bearer $token',
-            'X-Filename': _asciiSafeName(filename),
-            'X-Mime': mime,
-            'Content-Type': 'application/octet-stream',
-          },
-          body: bytes,
-        )
-        .timeout(Duration(seconds: seconds));
+    resp = await TransportRoutes.instance.requestOnce(
+      'POST',
+      host,
+      port,
+      '/upload',
+      upload: true,
+      client: client,
+      headers: {
+        'Authorization': 'Bearer $token',
+        'X-Filename': _asciiSafeName(filename),
+        'X-Mime': mime,
+        'Content-Type': 'application/octet-stream',
+      },
+      body: bytes,
+      timeout: Duration(seconds: seconds),
+    );
   } catch (e) {
     throw UploadException('上传失败(网络): $e');
-  } finally {
-    if (ownClient) uploader.close();
   }
   if (resp.statusCode != 200) {
     throw UploadException('上传失败: HTTP ${resp.statusCode} ${resp.body}');
@@ -200,13 +211,6 @@ Future<ChatAttachment> uploadFile({
 
 String attachmentUrl(String host, int port, String rel) {
   return backendUri(host, port, rel, upload: true).toString();
-}
-
-String attachmentUrlWithToken(String host, int port, String token, String rel) {
-  final uri = backendUri(host, port, rel, upload: true);
-  return uri
-      .replace(queryParameters: {...uri.queryParameters, 'token': token})
-      .toString();
 }
 
 Map<String, String> authHeader(String token) => {

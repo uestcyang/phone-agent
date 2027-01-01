@@ -1,0 +1,53 @@
+# Standalone loopback example. Both listeners serve the same device and task store.
+{
+	admin off
+	auto_https disable_redirects
+	skip_install_trust
+	log default {
+		exclude http.log.access http.log.error
+	}
+}
+
+https://primary.example.test, https://backup.example.test:8443 {
+	bind 127.0.0.1
+	tls internal
+	header Cache-Control "no-store"
+
+	@socket {
+		method GET
+		path /agents/agent_a
+		header Upgrade websocket
+	}
+	@read {
+		method GET
+		path /agents/agent_a/pair/request /agents/agent_a/pair/poll /agents/agent_a/healthz /agents/agent_a/roles /agents/agent_a/sessions /agents/agent_a/tasks /agents/agent_a/widget_summary /agents/agent_a/v1/access
+	}
+	@upload {
+		method POST
+		path /agents/agent_a/_upload/upload
+	}
+	@download {
+		method GET HEAD
+		path_regexp file ^/agents/agent_a/(_upload/)?upload/([0-9]{8})/([a-f0-9]{32}_[A-Za-z0-9._-]+)$
+	}
+
+	route {
+		handle @socket {
+			rewrite * /ws
+			reverse_proxy 127.0.0.1:8080
+		}
+		handle @read {
+			uri strip_prefix /agents/agent_a
+			reverse_proxy 127.0.0.1:8080
+		}
+		handle @upload {
+			rewrite * /upload
+			reverse_proxy 127.0.0.1:9080
+		}
+		handle @download {
+			rewrite * /upload/{re.file.2}/{re.file.3}
+			reverse_proxy 127.0.0.1:9080
+		}
+		respond 404
+	}
+}

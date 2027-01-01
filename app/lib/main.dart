@@ -13,8 +13,6 @@ import 'keepalive_bootstrap.dart';
 import 'local_store.dart';
 import 'incoming_share.dart';
 import 'incoming_share_dialog.dart';
-import 'backup_ingress_proxy.dart';
-import 'transport_routes.dart';
 
 const MethodChannel _routingChannel = MethodChannel(
   'org.phoneagent.app/routing',
@@ -48,7 +46,6 @@ void _handleRoutePush(MethodCall call) {
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  BackupIngressProxy.install(TransportRoutes.instance.backupOrigin);
   await loadChatBackground();
 
   await AgentAvatarStore.loadAll(kAgentRegistryFallback.map((a) => a.id));

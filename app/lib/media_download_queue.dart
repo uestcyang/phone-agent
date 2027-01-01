@@ -69,10 +69,12 @@ class _PendingItem {
   final int port;
   int attempt;
 
-  _PendingItem(this.att, this.host, this.port, {this.attempt = 0});
+  final String scope;
+  _PendingItem(this.att, this.host, this.port, this.scope, {this.attempt = 0});
 
   Map<String, dynamic> toJson() => {
     ...att.toJson(),
+    'scope': scope,
     'host': host,
     'port': port,
     'attempt': attempt,
@@ -82,6 +84,7 @@ class _PendingItem {
     MediaAttachment.fromJson(j),
     (j['host'] ?? '') as String,
     (j['port'] as num?)?.toInt() ?? 0,
+    j['scope'] as String,
     attempt: (j['attempt'] as num?)?.toInt() ?? 0,
   );
 }
@@ -90,23 +93,30 @@ class MediaDownloadQueue extends ChangeNotifier {
   MediaDownloadQueue._();
   static final MediaDownloadQueue instance = MediaDownloadQueue._();
 
-  static const _prefsPendingKey = 'media_dlq_pending_v1';
+  // Old unscoped entries are kept offline. Opening the original session
+  // enqueues its attachments under the current pairing.
+  static const _prefsPendingKey = 'media_dlq_pending_v2';
   static const _prefsLocalPathPrefix = 'media_dlq_localpath_';
   static const int _maxConcurrent = 2;
   static const int _maxBackoffSeconds = 60;
 
   static const int _maxAttempts = 5;
 
-  bool _loaded = false;
+  Future<void>? _loading;
   bool? _syncFolderWritableCache;
   final Map<String, _PendingItem> _pending = {};
   final Map<String, MediaDownloadState> _states = {};
   final Set<String> _active = {};
 
-  String _key(MediaAttachment a) => a.sha256.isNotEmpty ? a.sha256 : a.url;
+  String _key(MediaAttachment a, String scope) => sha256
+      .convert(utf8.encode(jsonEncode([scope, a.url, a.sha256])))
+      .toString();
 
-  MediaDownloadState stateFor(MediaAttachment a) =>
-      _states[_key(a)] ??
+  String _scope(String host, int port) =>
+      DeviceCredentials.dataScope(host, port, tokenFor(host, port));
+
+  MediaDownloadState stateFor(MediaAttachment a, String host, int port) =>
+      _states[_key(a, _scope(host, port))] ??
       const MediaDownloadState(status: MediaDownloadStatus.idle);
 
   Future<void> ensureStarted() async {
@@ -142,8 +152,9 @@ class MediaDownloadQueue extends ChangeNotifier {
     required int port,
   }) async {
     await _ensureLoaded();
-    final key = _key(a);
-    _pending[key] = _PendingItem(a, host, port, attempt: 0);
+    final scope = _scope(host, port);
+    final key = _key(a, scope);
+    _pending[key] = _PendingItem(a, host, port, scope);
     await _persistPending();
     _setState(
       key,
@@ -157,7 +168,8 @@ class MediaDownloadQueue extends ChangeNotifier {
     required String host,
     required int port,
   }) async {
-    final key = _key(a);
+    final scope = _scope(host, port);
+    final key = _key(a, scope);
 
     if (_pending.containsKey(key) || _active.contains(key)) return;
     final known = await _localPathFor(key);
@@ -179,7 +191,7 @@ class MediaDownloadQueue extends ChangeNotifier {
       }
       return;
     }
-    _pending[key] = _PendingItem(a, host, port);
+    _pending[key] = _PendingItem(a, host, port, scope);
     await _persistPending();
     _setState(
       key,
@@ -187,9 +199,9 @@ class MediaDownloadQueue extends ChangeNotifier {
     );
   }
 
-  Future<void> _ensureLoaded() async {
-    if (_loaded) return;
-    _loaded = true;
+  Future<void> _ensureLoaded() => _loading ??= _loadPending();
+
+  Future<void> _loadPending() async {
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(_prefsPendingKey);
     if (raw == null) return;
@@ -197,7 +209,13 @@ class MediaDownloadQueue extends ChangeNotifier {
       final list = (jsonDecode(raw) as List).cast<Map<String, dynamic>>();
       for (final j in list) {
         final item = _PendingItem.fromJson(j);
-        final key = _key(item.att);
+        final token = await DeviceCredentials.load(item.host, item.port);
+        if (token == null ||
+            token.isEmpty ||
+            item.scope != _scope(item.host, item.port)) {
+          continue;
+        }
+        final key = _key(item.att, item.scope);
         final known = await _localPathFor(key);
         if (known != null && await File(known).exists()) continue;
         _pending[key] = item;
@@ -258,11 +276,11 @@ class MediaDownloadQueue extends ChangeNotifier {
     }
   }
 
-  Future<Directory> _targetDir() async {
+  Future<Directory> _targetDir(String key) async {
     final base =
         await getExternalStorageDirectory() ??
         await getApplicationDocumentsDirectory();
-    final dir = Directory('${base.path}/downloads');
+    final dir = Directory('${base.path}/downloads/$key');
     if (!await dir.exists()) await dir.create(recursive: true);
     return dir;
   }
@@ -270,7 +288,7 @@ class MediaDownloadQueue extends ChangeNotifier {
   String _safeName(String name) {
     final base = name.split('/').last.split('\\').last;
     final safe = base.replaceAll(RegExp(r'[^A-Za-z0-9._一-鿿-]'), '_');
-    return safe.isEmpty ? 'file.bin' : safe;
+    return safe.isEmpty || safe == '.' || safe == '..' ? 'file.bin' : safe;
   }
 
   Future<void> _download(String key, _PendingItem item) async {
@@ -286,8 +304,9 @@ class MediaDownloadQueue extends ChangeNotifier {
         syncFolderWritable: writable,
       ),
     );
+    final client = http.Client();
     try {
-      final dir = await _targetDir();
+      final dir = await _targetDir(key);
       final finalPath = '${dir.path}/${_safeName(a.name)}';
       final partPath = '$finalPath.part';
       final partFile = File(partPath);
@@ -298,13 +317,20 @@ class MediaDownloadQueue extends ChangeNotifier {
       if (offset > 0) req.headers['Range'] = 'bytes=$offset-';
 
       final token = tokenFor(item.host, item.port);
-      if (token.isNotEmpty) req.headers['Authorization'] = 'Bearer $token';
-      final client = http.Client();
+      if (token.isEmpty || item.scope != _scope(item.host, item.port)) {
+        _pending.remove(key);
+        _active.remove(key);
+        await _persistPending();
+        return;
+      }
+      req.headers['Authorization'] = 'Bearer $token';
       final streamed = await client
           .send(req)
           .timeout(const Duration(seconds: 20));
       if (streamed.statusCode != 200 && streamed.statusCode != 206) {
-        client.close();
+        if (streamed.statusCode == 401 || streamed.statusCode == 403) {
+          item.attempt = _maxAttempts - 1;
+        }
         throw Exception('HTTP ${streamed.statusCode}');
       }
       final append = offset > 0 && streamed.statusCode == 206;
@@ -313,24 +339,31 @@ class MediaDownloadQueue extends ChangeNotifier {
       );
       var received = append ? offset : 0;
       final total = a.size > 0 ? a.size : null;
-      await for (final chunk in streamed.stream) {
-        sink.add(chunk);
-        received += chunk.length;
-        if (total != null) {
-          _setState(
-            key,
-            MediaDownloadState(
-              status: MediaDownloadStatus.downloading,
-              progress: (received / total).clamp(0, 1).toDouble(),
-              attempt: item.attempt,
-              syncFolderWritable: writable,
-            ),
-          );
+      try {
+        await for (final chunk in streamed.stream.timeout(
+          const Duration(seconds: 30),
+        )) {
+          if (received + chunk.length > 16 * 1024 * 1024) {
+            throw Exception('文件超出大小限制');
+          }
+          sink.add(chunk);
+          received += chunk.length;
+          if (total != null) {
+            _setState(
+              key,
+              MediaDownloadState(
+                status: MediaDownloadStatus.downloading,
+                progress: (received / total).clamp(0, 1).toDouble(),
+                attempt: item.attempt,
+                syncFolderWritable: writable,
+              ),
+            );
+          }
         }
+        await sink.flush();
+      } finally {
+        await sink.close();
       }
-      await sink.flush();
-      await sink.close();
-      client.close();
 
       if (a.sha256.isNotEmpty) {
         final digest = await sha256.bind(partFile.openRead()).first;
@@ -387,6 +420,7 @@ class MediaDownloadQueue extends ChangeNotifier {
         });
       }
     } finally {
+      client.close();
       _pump();
     }
   }

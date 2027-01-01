@@ -40,7 +40,7 @@ class QueueTests(unittest.TestCase):
    with self.assertRaises(ValueError):delivery.validate_id(v)
 class TransportTests(unittest.IsolatedAsyncioTestCase):
  async def asyncSetUp(self):
-  self.tmp=tempfile.TemporaryDirectory(dir=os.environ.get('PA_TEST_ROOT'));self.root=Path(self.tmp.name);self.script=self.root/'executor.py';self.script.write_text(RUNNER)
+  self.tmp=tempfile.TemporaryDirectory(dir=os.environ.get('PA_TEST_ROOT'));self.root=Path(self.tmp.name).resolve();self.script=self.root/'executor.py';self.script.write_text(RUNNER)
   self.token=secrets.token_urlsafe(32);self.s=Service(self.root/'state',self.token,[sys.executable,str(self.script)],timeout=3)
   self.server=TestServer(self.s.app);await self.server.start_server();self.client=ClientSession();self.headers={'Authorization':'Bearer '+self.token};self.sockets=[]
  async def asyncTearDown(self):
@@ -81,6 +81,56 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
  async def test_revoke(self):
   h,d=await self.pair();r=await self.client.post(self.url('/pair/revoke'),headers=self.headers,json={'device_id':d});self.assertEqual(r.status,200)
   r=await self.client.get(self.url('/healthz'),headers=h);self.assertEqual(r.status,401)
+ async def test_access_is_device_only_and_revocable(self):
+  for headers, status in (({},401), (self.headers,403)):
+   r=await self.client.get(self.url('/v1/access'),headers=headers)
+   self.assertEqual(r.status,status)
+  headers,device=await self.pair()
+  r=await self.client.get(self.url('/v1/access'),headers=headers)
+  self.assertEqual(r.headers['Cache-Control'],'no-store')
+  self.assertEqual(await r.json(),{
+   'schema':'phone-agent/access/v1','core_version':'0.2.0','role':'agent_a',
+   'capabilities':dict(submit=True,replay=True,upload=True,download=True)})
+  await self.client.post(self.url('/pair/revoke'),headers=self.headers,json={'device_id':device})
+  r=await self.client.get(self.url('/v1/access'),headers=headers)
+  self.assertEqual(r.status,401)
+ async def test_text_only_scope(self):
+  p=await (await self.client.get(self.url('/pair/request'))).json()
+  for scope, status in (('false',400), (False,200), (True,409)):
+   r=await self.client.post(self.url('/pair/approve'),headers=self.headers,
+                            json={'code':p['code'],'file_transfer':scope})
+   self.assertEqual(r.status,status)
+  r=await self.client.get(self.url('/pair/poll'),params={'pairing_id':p['pairing_id']})
+  h={'Authorization':'Bearer '+(await r.json())['token']}
+  data=await (await self.client.get(self.url('/v1/access'),headers=h)).json()
+  self.assertEqual(data['capabilities'],dict(submit=True,replay=True,upload=False,download=False))
+  r=await self.client.post(self.url('/upload'),headers=h,data=b'file')
+  self.assertEqual(r.status,403)
+  r=await self.client.get(self.url('/upload/20260101/a'),headers=h)
+  self.assertEqual(r.status,403)
+  ws,sid,_=await self.connect(h)
+  await ws.send_json({'sid':sid,'client_message_id':'example_attachment_001',
+                      'text':'hello','attachments':[{'rel':'/upload/20260101/a'}]})
+  self.assertEqual((await self.receive(ws,'message_rejected'))['text'],'File transfer disabled')
+  await self.submit(ws,sid)
+  reply=await self.receive(ws,'assistant')
+  self.assertEqual(reply['text'],'hello')
+  self.assertEqual(reply['media_attachments'],[])
+  self.assertEqual(self.s.db.execute('SELECT count(*) FROM files').fetchone()[0],0)
+ async def test_upgrade_preserves_existing_grants_and_revocations(self):
+  state=self.root/'previous'
+  state.mkdir(mode=0o700)
+  db=sqlite3.connect(state/'state.sqlite3')
+  db.execute('CREATE TABLE devices(digest TEXT PRIMARY KEY,principal TEXT UNIQUE,revoked INTEGER DEFAULT 0)')
+  db.executemany('INSERT INTO devices VALUES(?,?,?)',[('x','active',0),('y','revoked',1)])
+  db.commit()
+  db.close()
+  previous=Service(state,self.token,[sys.executable,str(self.script)])
+  try:
+   self.assertTrue(previous.file_transfer('active'))
+   self.assertFalse(previous.file_transfer('revoked'))
+  finally:
+   await previous.cleanup(previous.app)
  async def test_original_delivery_handshake(self):
   _,_,d=await self.connect();self.assertEqual(d['message_delivery'],'message-ack-v1')
  async def test_executor_and_file_roundtrip(self):
@@ -106,8 +156,8 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
   r=await self.client.get(self.url(d['rel']),headers=self.headers);self.assertEqual(await r.read(),b'payload')
  async def test_upload_unauthorized(self):
   r=await self.client.post(self.url('/upload'),data=b'payload');self.assertEqual(r.status,401)
- async def test_media_query_token(self):
-  r=await self.client.post(self.url('/upload'),headers=self.headers,data=b'payload');d=await r.json();r=await self.client.get(self.url(d['rel']),params={'token':self.token});self.assertEqual(await r.read(),b'payload')
+ async def test_media_query_token_rejected(self):
+  r=await self.client.post(self.url('/upload'),headers=self.headers,data=b'payload');d=await r.json();r=await self.client.get(self.url(d['rel']),params={'token':self.token});self.assertEqual(r.status,401)
  async def test_cross_device_file_denied(self):
   r=await self.client.post(self.url('/upload'),headers=self.headers,data=b'payload');d=await r.json();h,_=await self.pair();r=await self.client.get(self.url(d['rel']),headers=h);self.assertEqual(r.status,404)
  async def test_artifact_path_traversal(self):

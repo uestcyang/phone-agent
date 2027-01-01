@@ -20,27 +20,7 @@ Future<void> downloadFileVia(
   required String relPath,
   String? filename,
 }) async {
-  final url = backendUri(host, port, relPath).toString();
-  final token = tokenFor(host, port);
-  final name = filename ?? relPath.split('/').last;
-  final messenger = ScaffoldMessenger.of(context);
-  try {
-    await _downloaderChannel.invokeMethod('download', {
-      'url': url,
-      'filename': name,
-      'token': token,
-    });
-    messenger.showSnackBar(
-      SnackBar(
-        content: Text('已开始下载: $name'),
-        duration: const Duration(seconds: 2),
-      ),
-    );
-  } catch (e) {
-    messenger.showSnackBar(
-      SnackBar(content: Text('下载失败: $e'), duration: const Duration(seconds: 2)),
-    );
-  }
+  return _download(context, host, port, relPath, filename, upload: false);
 }
 
 Future<void> downloadAttachmentVia(
@@ -49,41 +29,108 @@ Future<void> downloadAttachmentVia(
   required int port,
   required String rel,
   String? filename,
+}) => _download(context, host, port, rel, filename, upload: true);
+
+Future<void> _download(
+  BuildContext context,
+  String host,
+  int port,
+  String path,
+  String? filename, {
+  required bool upload,
 }) async {
-  final url = attachmentUrl(host, port, rel);
-  final token = tokenFor(host, port);
-  final name = filename ?? rel.split('/').last;
+  final name = filename ?? path.split('/').last;
   final messenger = ScaffoldMessenger.of(context);
   try {
+    final url = backendUri(host, port, path, upload: upload);
+    final token = await DeviceCredentials.load(host, port);
+    if (token == null || token.isEmpty) throw StateError('请先配对');
     await _downloaderChannel.invokeMethod('download', {
-      'url': url,
+      'url': url.toString(),
       'filename': name,
       'token': token,
     });
-    messenger.showSnackBar(
-      SnackBar(
-        content: Text('已开始下载: $name'),
-        duration: const Duration(seconds: 2),
-      ),
-    );
-  } catch (e) {
-    messenger.showSnackBar(
-      SnackBar(content: Text('下载失败: $e'), duration: const Duration(seconds: 2)),
-    );
+    if (messenger.mounted) {
+      messenger.showSnackBar(SnackBar(content: Text('已保存 $name')));
+    }
+  } catch (_) {
+    if (messenger.mounted) {
+      messenger.showSnackBar(const SnackBar(content: Text('文件下载失败')));
+    }
   }
 }
 
-class VoiceBubble extends StatefulWidget {
-  final String url;
-  const VoiceBubble({super.key, required this.url});
+// Native media players and Image.network may follow redirects. Fetch once
+// through the authenticated transport and only pass bytes to the renderer.
+typedef _MediaSource = ({String host, int port, String path, bool upload});
 
-  @override
-  State<VoiceBubble> createState() => _VoiceBubbleState();
+Future<Uint8List> _readMedia(_MediaSource source) async {
+  final token = await DeviceCredentials.load(source.host, source.port);
+  if (token == null || token.isEmpty) throw StateError('请先配对');
+  final response = await TransportRoutes.instance.requestOnce(
+    'GET',
+    source.host,
+    source.port,
+    source.path,
+    upload: source.upload,
+    headers: authHeader(token),
+    timeout: const Duration(seconds: 30),
+  );
+  if (response.statusCode != 200) throw StateError('附件读取失败');
+  return response.bodyBytes;
 }
 
-class _VoiceBubbleState extends State<VoiceBubble> {
+class _PrivateImage extends StatefulWidget {
+  final _MediaSource source;
+  _PrivateImage(this.source) : super(key: ValueKey(source));
+
+  @override
+  State<_PrivateImage> createState() => _PrivateImageState();
+}
+
+class _PrivateImageState extends State<_PrivateImage> {
+  late final Future<Uint8List> _bytes = _readMedia(widget.source);
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<Uint8List>(
+    future: _bytes,
+    builder: (context, snapshot) {
+      if (snapshot.hasError) return const Icon(Icons.broken_image_outlined);
+      final bytes = snapshot.data;
+      if (bytes == null) {
+        return const SizedBox.square(
+          dimension: 20,
+          child: CircularProgressIndicator(strokeWidth: 2),
+        );
+      }
+      return GestureDetector(
+        onTap: () => openImageViewer(context, bytes),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(8),
+          child: Image.memory(
+            bytes,
+            width: widget.source.upload ? 180 : null,
+            fit: widget.source.upload ? BoxFit.cover : BoxFit.contain,
+            errorBuilder: (_, _, _) => const Icon(Icons.broken_image_outlined),
+          ),
+        ),
+      );
+    },
+  );
+}
+
+class _VoiceBubble extends StatefulWidget {
+  final _MediaSource source;
+  _VoiceBubble(this.source) : super(key: ValueKey(source));
+
+  @override
+  State<_VoiceBubble> createState() => _VoiceBubbleState();
+}
+
+class _VoiceBubbleState extends State<_VoiceBubble> {
   final AudioPlayer _player = AudioPlayer();
   bool _playing = false;
+  bool _loading = false;
 
   @override
   void initState() {
@@ -100,12 +147,26 @@ class _VoiceBubbleState extends State<VoiceBubble> {
   }
 
   Future<void> _toggle() async {
-    if (_playing) {
-      await _player.pause();
-      if (mounted) setState(() => _playing = false);
-    } else {
-      await _player.play(UrlSource(widget.url));
-      if (mounted) setState(() => _playing = true);
+    if (_loading) return;
+    setState(() => _loading = true);
+    try {
+      if (_playing) {
+        await _player.pause();
+        if (mounted) setState(() => _playing = false);
+      } else {
+        final bytes = await _readMedia(widget.source);
+        if (!mounted) return;
+        await _player.play(BytesSource(bytes));
+        if (mounted) setState(() => _playing = true);
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('语音播放失败')));
+      }
+    } finally {
+      if (mounted) setState(() => _loading = false);
     }
   }
 
@@ -123,7 +184,14 @@ class _VoiceBubbleState extends State<VoiceBubble> {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(_playing ? Icons.pause_circle : Icons.play_circle, size: 22),
+            Icon(
+              _loading
+                  ? Icons.hourglass_top
+                  : _playing
+                  ? Icons.pause_circle
+                  : Icons.play_circle,
+              size: 22,
+            ),
             const SizedBox(width: 6),
             const Text('语音消息', style: TextStyle(fontSize: 12)),
           ],
@@ -139,27 +207,9 @@ Widget buildAttachmentWidget(
   required String host,
   required int port,
 }) {
-  final url = attachmentUrl(host, port, a.rel);
-  if (a.isImage) {
-    final headers = authHeader(tokenFor(host, port));
-    return GestureDetector(
-      onTap: () => openImageViewer(context, url, headers: headers),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(8),
-        child: Image.network(
-          url,
-          width: 180,
-          fit: BoxFit.cover,
-          headers: headers,
-        ),
-      ),
-    );
-  }
-  if (a.isAudio) {
-    return VoiceBubble(
-      url: attachmentUrlWithToken(host, port, tokenFor(host, port), a.rel),
-    );
-  }
+  final source = (host: host, port: port, path: a.rel, upload: true);
+  if (a.isImage) return _PrivateImage(source);
+  if (a.isAudio) return _VoiceBubble(source);
   return GestureDetector(
     onTap: () => downloadAttachmentVia(
       context,
@@ -350,16 +400,13 @@ IconData toolIcon(ChatMessage m) {
       m.toolName == 'file_list') {
     return Icons.folder_open;
   }
-  if (m.toolName == 'pai_submit' || m.toolName == 'pai_status')
+  if (m.toolName == 'pai_submit' || m.toolName == 'pai_status') {
     return Icons.send_to_mobile;
+  }
   return Icons.terminal;
 }
 
-void openImageViewer(
-  BuildContext context,
-  String url, {
-  Map<String, String>? headers,
-}) {
+void openImageViewer(BuildContext context, Uint8List bytes) {
   Navigator.of(context).push(
     MaterialPageRoute(
       builder: (_) => Scaffold(
@@ -372,7 +419,7 @@ void openImageViewer(
           child: InteractiveViewer(
             minScale: 0.5,
             maxScale: 5,
-            child: Image.network(url, headers: headers),
+            child: Image.memory(bytes),
           ),
         ),
       ),
@@ -853,10 +900,6 @@ Widget _toolCard(
       onToggleCollapse: onToggleCollapse,
     );
   }
-  final imageUrl = m.toolImage != null
-      ? backendUri(host, port, m.toolImage!).toString()
-      : null;
-  final imageHeaders = authHeader(tokenFor(host, port));
   final outLines = (m.toolOut ?? '').split('\n');
   final isLong = outLines.length > 6;
   final displayOut = (isLong && !m.toolExpanded)
@@ -1001,20 +1044,14 @@ Widget _toolCard(
                 ),
               ),
             ],
-            if (imageUrl != null) ...[
+            if (m.toolImage != null) ...[
               const SizedBox(height: 6),
-              GestureDetector(
-                onTap: () =>
-                    openImageViewer(context, imageUrl, headers: imageHeaders),
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(6),
-                  child: Image.network(
-                    imageUrl,
-                    fit: BoxFit.contain,
-                    headers: imageHeaders,
-                  ),
-                ),
-              ),
+              _PrivateImage((
+                host: host,
+                port: port,
+                path: m.toolImage!,
+                upload: false,
+              )),
             ],
             if (m.toolFile != null) ...[
               const SizedBox(height: 6),

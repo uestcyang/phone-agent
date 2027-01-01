@@ -1,74 +1,59 @@
 # Phone Agent
 
-### Your native AI agent, from your Android phone.
+**Send a job from Android, put the phone away, and come back for the result.** Phone Agent gives an existing agent CLI a self-hosted mobile client. Your CLI keeps its tools, model and execution loop.
 
-**Phone Agent is a self-hosted Android client and durable task transport for an agent CLI you already use.** Pair your phone, send work to your own machine, reconnect after a network change, and retrieve the output files. The existing CLI keeps control of the model, tools and agent loop.
+[中文](README.zh-CN.md) · [Setup](docs/SETUP.md) · [Gateway](docs/GATEWAY.md) · [Validation](docs/VALIDATION.md) · [Security](SECURITY.md) · [MIT](LICENSE)
 
-[中文说明](README.zh-CN.md) · [Setup](docs/SETUP.md) · [Validation](docs/VALIDATION.md) · [Security](SECURITY.md) · [MIT license](LICENSE)
+## Try a dropped connection
 
-**Core Edition · source release · Android + Python**
-
-## The workflow
-
-```text
-Android phone                         Your host
-┌──────────────────┐                 ┌─────────────────────────┐
-│ Pair once        │  authenticated  │ Durable task queue      │
-│ Send a task      │ ◄─────────────► │ Native CLI adapter      │
-│ Reconnect later  │   WebSocket +   │ Your existing agent CLI │
-│ Retrieve files   │      HTTP       │ Local workspace/output  │
-└──────────────────┘                 └─────────────────────────┘
-```
-
-This is **not** a model running on the phone, a phone GUI automation agent, or another agent framework. It is the mobile entry point and delivery layer around your configured executor.
-
-## What the core edition does
-
-| Need | Implementation |
-|---|---|
-| Reach your own agent from Android | Flutter client, explicit server configuration and native CLI adapter |
-| Avoid losing tasks on a flaky connection | Persisted client outbox, durable acknowledgements and server-side receipts |
-| Avoid rerunning an acknowledged task | Message-id deduplication and conflicting-payload rejection |
-| Resume a conversation after reconnecting | Persisted, ordered event replay |
-| Receive actual work products | Authenticated uploads/downloads and bounded artifact collection |
-| Keep devices separated | Administrator-approved pairing, revocation and per-device session/file checks |
-
-An interrupted in-flight job is **not automatically repeated after a server restart**. External side effects cannot be made magically exactly-once by a WebSocket wrapper; the operator decides how to resume the job.
-
-## Start here
-
-You need Android, a Flutter toolchain for building the client, Python 3.11+ on Linux or macOS, and an executor you control. There is no hosted subscription or bundled model credential.
+Run the demo on Linux or macOS with Python 3.11+. It uses temporary storage, real local HTTP and WebSocket connections, and a synthetic executor. No phone, API key or model account is required.
 
 ```sh
 python3 -m venv .venv
 .venv/bin/python -m pip install -r server/requirements.lock
+.venv/bin/python -IB tools/demo_continuity.py
 ```
 
-Then follow the [setup guide](docs/SETUP.md) to generate an administrator token locally, configure the executor command, start the service, build the app and approve a device. A missing token or executor command prevents startup. Nothing defaults to a maintainer's server.
+The client disconnects as soon as it receives a durable acknowledgement. The executor finishes. The demo then restarts the service on a new port, resumes the session, submits the same message ID, verifies the downloaded artifact and revokes access. A counter checks that the command ran once.
 
-`server/native_runner.py` adapts a trusted CLI that accepts a prompt on stdin and emits text on stdout. Provider-specific flags and authorization remain your responsibility. **A published adapter boundary is not a claim of tested compatibility with every commercial agent.**
+> PASS | paired once | resumed after restart | one execution | artifact verified | revoked
 
-## Tested, without inflating the claim
+## What's new in Core 0.2
 
-The reviewed core passed **37 server tests on both Linux and macOS**, **10 Flutter tests**, a synthetic native-CLI adapter test, and an Android debug build. The tests exercise real local HTTP/WebSocket connections and child processes. [Full scope and limitations](docs/VALIDATION.md).
+| Situation | Behavior |
+| --- | --- |
+| The primary gateway stops responding | The Android client can reconnect through a configured standby. A failed authorization never selects a different route. |
+| You want to check which path is working | Settings shows the confirmed session route and the device's current file grant separately. |
+| A device should only exchange text | Approve with `--text-only`. Core refuses file uploads, downloads and message attachments. |
+| You need to retire a device | Run `server/manage.py --revoke DEVICE_ID` on the host. The same decision applies across both routes. |
 
-No paid-model account or physical-device UI end-to-end test is claimed. The release contains source, not a prebuilt APK.
+## One service behind both paths
 
-## Deliberately outside this release
+```mermaid
+flowchart TD
+    Phone["Android · Flutter"] --> Direct["Local USB"]
+    Phone --> Primary["Primary HTTPS"]
+    Phone -.-> Backup["Standby HTTPS"]
+    Direct --> Core["Phone Agent Core"]
+    Primary --> Core
+    Backup --> Core
+    Core <--> State[("SQLite + artifacts")]
+    Core --> Adapter["JSON adapter"]
+    Adapter --> CLI["Your agent CLI"]
+```
 
-Personal deployment topology, account/quota collectors, infrastructure repair, private role presets and runtime data are excluded. The standalone server does not implement voice, incognito storage or a device-control tunnel. Some extension UI can support other backends, but that is not functionality promised by this core server.
+Choose local development over USB or configure trusted TLS gateways. The two gateways share one service, queue and state directory. A second gateway protects against an ingress outage. The executor host still needs to be available.
 
-Remote deployments require your own HTTPS configuration. The executor is **not an OS sandbox**; use an appropriately restricted account or container. See [SECURITY.md](SECURITY.md).
+A durable receipt means the request was stored. Completion is a separate event. Reconnecting replays the stored events. A matching retry reuses the receipt. Reusing an ID with different content is rejected. If the server stops **during execution**, inspect the job before resuming it. Core never automatically repeats an interrupted command.
 
-## Related open-source projects
+## Run your own executor
 
-- [DeepMemo](https://github.com/uestcyang/deepmemo): persistent semantic memory and deterministic fact updates for agents.
-- [Coldstore](https://github.com/uestcyang/coldstore): hot/warm/cold workspace tiering with proof-gated eviction.
+1. [Configure the service and build Android](docs/SETUP.md). The default build targets localhost.
+2. Pair the device from the host. Use [the gateway example](docs/GATEWAY.md) for remote access.
+3. Plug in a trusted JSON adapter or [the stdin/stdout CLI adapter](server/native_runner.py). Run it with restricted OS permissions.
 
-They address different layers and are **not required dependencies** of Phone Agent.
+**Upgrading from 0.1?** Back up the state directory and upgrade both ends. A TLS build needs a fresh pairing once. A fresh pairing gets a separate history. Review the [migration guide](docs/SETUP.md#upgrade-from-01) before you switch.
 
-## Contribute
+Core is a source release. Bring your own executor, credentials and signing configuration. The public project includes one generic agent and no hosted service, personal presets, device-control tunnel or prebuilt APK.
 
-The most useful early contributions are reproducible setup reports, tested native-CLI adapters and client connectivity fixes. [Contribution guide](CONTRIBUTING.md). Use synthetic examples and remove tokens, hostnames and personal paths before attaching logs.
-
-If the project solves a real problem for you, a Star helps other developers discover it. Usage reports and reproducible issues are even more useful.
+[Release notes](docs/RELEASE_NOTES_v0.2.0.md) · [Contributing](CONTRIBUTING.md) · Related projects [DeepMemo](https://github.com/uestcyang/deepmemo) and [Coldstore](https://github.com/uestcyang/coldstore)
